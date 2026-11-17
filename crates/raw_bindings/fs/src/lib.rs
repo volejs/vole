@@ -176,7 +176,8 @@ fn fs_write_file_sync(path: String, data: String) -> Result<()> {
 
 fn fs_write_file_sync_buf(path: String, data: TypedArray<u8>) -> Result<()> {
     let bytes = if let Some(raw) = data.as_raw() {
-        unsafe { std::slice::from_raw_parts(raw.ptr.as_ptr(), raw.len) }.to_vec()
+        // Safety: copy/use the bytes synchronously before JS can run again.
+        unsafe { std::slice::from_raw_parts(raw.cast::<u8>().as_ptr(), raw.len()) }.to_vec()
     } else {
         Vec::new()
     };
@@ -270,7 +271,8 @@ async fn fs_write_file_buf<'js>(
     data: TypedArray<'js, u8>,
 ) -> Result<()> {
     let bytes = if let Some(raw) = data.as_raw() {
-        unsafe { std::slice::from_raw_parts(raw.ptr.as_ptr(), raw.len) }.to_vec()
+        // Safety: copy/use the bytes synchronously before JS can run again.
+        unsafe { std::slice::from_raw_parts(raw.cast::<u8>().as_ptr(), raw.len()) }.to_vec()
     } else {
         Vec::new()
     };
@@ -343,8 +345,7 @@ enum HandleEntry {
     Dir(Arc<TokioMutex<tokio::fs::ReadDir>>),
 }
 
-static FILES: std::sync::OnceLock<Mutex<HashMap<u64, HandleEntry>>> =
-    std::sync::OnceLock::new();
+static FILES: std::sync::OnceLock<Mutex<HashMap<u64, HandleEntry>>> = std::sync::OnceLock::new();
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn files() -> &'static Mutex<HashMap<u64, HandleEntry>> {
@@ -356,12 +357,7 @@ fn next_id() -> u64 {
 }
 
 fn get_file(id: u64) -> Result<Arc<TokioMutex<tokio::fs::File>>> {
-    match files()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .cloned()
-    {
+    match files().lock().unwrap().get(&id).cloned() {
         Some(HandleEntry::File(handle)) => Ok(handle),
         Some(HandleEntry::Dir(_)) => Err(rquickjs::Error::Exception),
         None => Err(rquickjs::Error::Exception),
@@ -369,12 +365,7 @@ fn get_file(id: u64) -> Result<Arc<TokioMutex<tokio::fs::File>>> {
 }
 
 fn get_dir(id: u64) -> Result<Arc<TokioMutex<tokio::fs::ReadDir>>> {
-    match files()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .cloned()
-    {
+    match files().lock().unwrap().get(&id).cloned() {
         Some(HandleEntry::Dir(handle)) => Ok(handle),
         Some(HandleEntry::File(_)) => Err(rquickjs::Error::Exception),
         None => Err(rquickjs::Error::Exception),
@@ -409,7 +400,10 @@ impl<'js> JsClass<'js> for FileHandle {
     fn prototype(ctx: &Ctx<'js>) -> Result<Option<Object<'js>>> {
         let proto = Object::new(ctx.clone())?;
         proto.set("read", Function::new(ctx.clone(), file_handle_read)?)?;
-        proto.set("readEntries", Function::new(ctx.clone(), file_handle_read_entries)?)?;
+        proto.set(
+            "readEntries",
+            Function::new(ctx.clone(), file_handle_read_entries)?,
+        )?;
         proto.set("write", Function::new(ctx.clone(), file_handle_write)?)?;
         proto.set("seek", Function::new(ctx.clone(), file_handle_seek)?)?;
         proto.set("close", Function::new(ctx.clone(), file_handle_close)?)?;
@@ -456,7 +450,10 @@ fn file_handle_read<'js>(
     Ok(promise)
 }
 
-fn file_handle_read_entries<'js>(ctx: Ctx<'js>, this: This<Class<'js, FileHandle>>) -> Result<Promise<'js>> {
+fn file_handle_read_entries<'js>(
+    ctx: Ctx<'js>,
+    this: This<Class<'js, FileHandle>>,
+) -> Result<Promise<'js>> {
     let id = this.try_borrow()?.id;
     let dir = get_dir(id)?;
     let (promise, resolve, reject) = ctx.promise()?;
@@ -488,7 +485,8 @@ fn file_handle_write<'js>(
     let id = this.try_borrow()?.id;
     let file = get_file(id)?;
     let bytes = if let Some(raw) = data.as_raw() {
-        unsafe { std::slice::from_raw_parts(raw.ptr.as_ptr(), raw.len) }.to_vec()
+        // Safety: copy/use the bytes synchronously before JS can run again.
+        unsafe { std::slice::from_raw_parts(raw.cast::<u8>().as_ptr(), raw.len()) }.to_vec()
     } else {
         Vec::new()
     };

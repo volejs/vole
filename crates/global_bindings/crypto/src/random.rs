@@ -1,4 +1,4 @@
-use rquickjs::{Ctx, Exception, Result, TypedArray, Value};
+use rquickjs::{Ctx, Exception, Result, TypedArray, U8Clamped, Value};
 
 use crate::provider::{CryptoProvider, default_provider};
 use vole_core::{
@@ -44,8 +44,11 @@ pub(crate) fn crypto_get_random_values<'js>(
 
     match kind {
         IntegerTypedArrayKind::Int8 => fill_typed_array(&ctx, array.get::<TypedArray<'js, i8>>()?)?,
-        IntegerTypedArrayKind::Uint8 | IntegerTypedArrayKind::Uint8Clamped => {
+        IntegerTypedArrayKind::Uint8 => {
             fill_typed_array(&ctx, array.get::<TypedArray<'js, u8>>()?)?
+        }
+        IntegerTypedArrayKind::Uint8Clamped => {
+            fill_typed_array(&ctx, array.get::<TypedArray<'js, U8Clamped>>()?)?
         }
         IntegerTypedArrayKind::Int16 => {
             fill_typed_array(&ctx, array.get::<TypedArray<'js, i16>>()?)?
@@ -74,8 +77,9 @@ fn fill_typed_array<'js, T>(ctx: &Ctx<'js>, array: TypedArray<'js, T>) -> Result
     let Some(raw) = array.as_raw() else {
         return Err(Exception::throw_type(ctx, "TypedArray buffer is detached"));
     };
-    let byte_len = raw.len * std::mem::size_of::<T>();
-    let bytes = unsafe { std::slice::from_raw_parts_mut(raw.ptr.as_ptr().cast::<u8>(), byte_len) };
+    // as_raw() describes bytes, regardless of the TypedArray element type.
+    // Safety: no JS executes while the provider fills this view.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(raw.cast::<u8>().as_ptr(), raw.len()) };
     fill_random_bytes(ctx, bytes)
 }
 

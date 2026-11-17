@@ -45,7 +45,8 @@ pub fn init(_ctx: &Ctx) -> Result<()> {
 
 fn wasm_compile(_ctx: Ctx, data: TypedArray<u8>) -> Result<u64> {
     let bytes = if let Some(raw) = data.as_raw() {
-        unsafe { std::slice::from_raw_parts(raw.ptr.as_ptr(), raw.len) }
+        // Safety: copy/use the bytes synchronously before JS can run again.
+        unsafe { std::slice::from_raw_parts(raw.cast::<u8>().as_ptr(), raw.len()) }
     } else {
         return Err(rquickjs::Error::Exception);
     };
@@ -351,7 +352,8 @@ fn wasm_memory_write<'js>(
         .ok_or(rquickjs::Error::Exception)?;
 
     let bytes = if let Some(raw) = data.as_raw() {
-        unsafe { std::slice::from_raw_parts(raw.ptr.as_ptr(), raw.len) }
+        // Safety: copy/use the bytes synchronously before JS can run again.
+        unsafe { std::slice::from_raw_parts(raw.cast::<u8>().as_ptr(), raw.len()) }
     } else {
         return Err(rquickjs::Error::Exception);
     };

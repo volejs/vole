@@ -24,7 +24,7 @@ categories = ["command-line-utilities", "development-tools"]
 [workspace.dependencies]
 vole-module = { path = "crates/modules" }
 
-rquickjs = "0.12"
+rquickjs = "0.14"
 rquickjs-serde = "0.6.1"
 
 tokio = "1"

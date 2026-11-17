@@ -1464,7 +1464,8 @@ mod tests {
                     }
                     let value: rquickjs::Value = chunk.get("value")?;
                     if let Ok(ta) = rquickjs::TypedArray::<u8>::from_value(value) {
-                        if let Some(bytes) = ta.as_bytes() {
+                        // Safety: copy the chunk before the next asynchronous read.
+                        if let Some(bytes) = unsafe { ta.as_bytes() } {
                             result.extend_from_slice(bytes);
                         }
                     }

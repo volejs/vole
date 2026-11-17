@@ -99,8 +99,8 @@ fn clone_object_like<'js>(
     }
 
     if let Some(array_buffer) = ArrayBuffer::from_value(value.clone()) {
-        let bytes = array_buffer
-            .as_bytes()
+        // Safety: the source is copied without invoking JS or yielding.
+        let bytes = unsafe { array_buffer.as_bytes() }
             .ok_or_else(|| Exception::throw_type(ctx, "Cannot clone a detached ArrayBuffer"))?;
         return Ok(ArrayBuffer::new_copy(ctx.clone(), bytes)?.into_value());
     }
@@ -227,8 +227,8 @@ fn clone_array_buffer_view<'js>(
     let buffer: ArrayBuffer<'js> = object.get("buffer")?;
     let offset: usize = object.get("byteOffset").unwrap_or(0);
     let length: usize = object.get("byteLength").unwrap_or(0);
-    let bytes = buffer
-        .as_bytes()
+    // Safety: all JS property reads are complete; only a synchronous copy follows.
+    let bytes = unsafe { buffer.as_bytes() }
         .ok_or_else(|| Exception::throw_type(ctx, "Cannot clone a detached ArrayBuffer"))?;
     let end = offset.saturating_add(length).min(bytes.len());
     let cloned_buffer = ArrayBuffer::new_copy(ctx.clone(), &bytes[offset..end])?;

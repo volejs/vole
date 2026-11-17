@@ -22,6 +22,9 @@ use std::ffi::c_void;
 
 use rquickjs::{ArrayBuffer, Ctx, Exception, Result, Value, qjs};
 
+const FIXED_SIZE: qjs::size_t = 0;
+const FREE: qjs::size_t = 0;
+
 /// 将 `ArrayBuffer` 标记为 immutable。
 ///
 /// 标记之后，通过 `Uint8Array` / `DataView` 写入会失败，严格模式下会抛出
@@ -58,11 +61,13 @@ pub fn shared_array_buffer_view<'js>(
     let raw = source
         .as_raw()
         .ok_or_else(|| Exception::throw_type(ctx, "cannot view a detached ArrayBuffer"))?;
-    debug_assert!(
-        offset.checked_add(len).is_some_and(|e| e <= raw.len),
-        "shared_array_buffer_view: slice out of range"
-    );
-    let ptr = unsafe { raw.ptr.as_ptr().add(offset) };
+    if !offset.checked_add(len).is_some_and(|end| end <= raw.len()) {
+        return Err(Exception::throw_range(
+            ctx,
+            "shared ArrayBuffer view is out of bounds",
+        ));
+    }
+    let ptr = unsafe { raw.cast::<u8>().as_ptr().add(offset) };
 
     // 复制源 `JSValue` 引用。返回的 ArrayBuffer 在 free callback 中释放
     // 这份引用，从而保证源 buffer 的底层存储在共享视图存活期间不会释放。
@@ -71,7 +76,16 @@ pub fn shared_array_buffer_view<'js>(
     let source_val = unsafe { qjs::JS_DupValueRT(rt, source.as_value().as_raw()) };
     let opaque = Box::into_raw(Box::new(source_val)) as *mut c_void;
 
-    extern "C" fn free_shared(rt: *mut qjs::JSRuntime, opaque: *mut c_void, _ptr: *mut c_void) {
+    extern "C" fn free_shared(
+        rt: *mut qjs::JSRuntime,
+        opaque: *mut c_void,
+        _ptr: *mut c_void,
+        size: qjs::size_t,
+    ) -> *mut c_void {
+        // This storage is fixed-size; only a free request releases its owner.
+        if size != FREE {
+            return std::ptr::null_mut();
+        }
         // `opaque` is guaranteed non-null: the only QuickJS code path
         // that loses it is `.transfer()`, which is blocked by the
         // immutability flag we set below.
@@ -79,6 +93,7 @@ pub fn shared_array_buffer_view<'js>(
             let boxed = Box::from_raw(opaque as *mut qjs::JSValue);
             qjs::JS_FreeValueRT(rt, *boxed);
         }
+        std::ptr::null_mut()
     }
 
     let view = unsafe {
@@ -86,14 +101,14 @@ pub fn shared_array_buffer_view<'js>(
             ctx_ptr,
             ptr,
             len as _,
+            FIXED_SIZE,
             Some(free_shared),
             opaque,
             /*is_shared=*/ false,
         );
         if qjs::JS_IsException(val) {
             // QuickJS 没有接管 `opaque`，这里需要自行释放。
-            let boxed = Box::from_raw(opaque as *mut qjs::JSValue);
-            qjs::JS_FreeValueRT(rt, *boxed);
+            free_shared(rt, opaque, ptr as *mut c_void, FREE);
             return Err(ctx.throw(ctx.catch()));
         }
         let value = Value::from_raw(ctx.clone(), val);

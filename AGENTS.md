@@ -71,7 +71,7 @@ known runtime differences.
 
 ## Key Dependencies
 
-- `rquickjs = "0.12"` with features `futures`, `loader` — QuickJS async bindings
+- `rquickjs = "0.14"` with features `futures`, `loader` — QuickJS async bindings
 - `tokio` — async runtime (both crates)
 - `clap` with `derive` — CLI argument parsing
 - `oxc_*` — TypeScript transpilation (`crates/modules`)

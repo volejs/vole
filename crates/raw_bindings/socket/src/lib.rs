@@ -100,7 +100,8 @@ fn socket_write<'js>(ctx: Ctx<'js>, id: u64, data: TypedArray<'js, u8>) -> Resul
         .cloned()
         .ok_or(rquickjs::Error::Exception)?;
     let bytes = if let Some(raw) = data.as_raw() {
-        unsafe { std::slice::from_raw_parts(raw.ptr.as_ptr(), raw.len) }.to_vec()
+        // Safety: copy/use the bytes synchronously before JS can run again.
+        unsafe { std::slice::from_raw_parts(raw.cast::<u8>().as_ptr(), raw.len()) }.to_vec()
     } else {
         Vec::new()
     };

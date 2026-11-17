@@ -48,17 +48,15 @@ impl TextEncoder {
         let src = src.as_str();
 
         if let Ok(typed_array) = TypedArray::<u8>::from_value(dst) {
-            let dst_length = typed_array.len();
-            let dst_offset: usize = typed_array.get("byteOffset")?;
-            let array_buffer = typed_array.arraybuffer()?;
-            let raw = array_buffer
+            let raw = typed_array
                 .as_raw()
                 .ok_or("ArrayBuffer is detached")
                 .or_throw(&ctx)?;
 
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(raw.ptr.as_ptr().add(dst_offset), dst_length)
-            };
+            // Safety: the pointer already describes this view's byte range;
+            // no JS executes until the UTF-8 bytes have been written.
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(raw.cast::<u8>().as_ptr(), raw.len()) };
 
             let mut written = 0;
             let dst_len = dst.len();

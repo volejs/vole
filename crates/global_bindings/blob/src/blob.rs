@@ -202,7 +202,8 @@ impl<'js> Blob<'js> {
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        self.data.as_bytes().unwrap_or(&[])
+        // Safety: Blob storage is private and its shared views are immutable.
+        unsafe { self.data.as_bytes() }.unwrap_or(&[])
     }
 }
 
@@ -253,7 +254,8 @@ fn bytes_from_parts<'js>(
                 continue;
             }
             if let Some(x) = ArrayBuffer::from_object(object.clone()) {
-                data.extend_from_slice(x.as_bytes().ok_or_else(|| {
+                // Safety: copy before running any further JS.
+                data.extend_from_slice(unsafe { x.as_bytes() }.ok_or_else(|| {
                     Exception::throw_type(ctx, "Cannot create a blob with detached buffer")
                 })?);
                 continue;

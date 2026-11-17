@@ -175,9 +175,15 @@ fn value_to_arg<'js>(value: Value<'js>, type_name: &str) -> Result<(Box<dyn Send
 
 fn value_bytes<'js>(value: Value<'js>) -> Result<Vec<u8>> {
     if let Ok(ab) = value.get::<ArrayBuffer<'js>>() {
-        Ok(<ArrayBuffer<'js> as AsRef<[u8]>>::as_ref(&ab).to_vec())
+        // Safety: copy before the native call can outlive the JS view.
+        unsafe { ab.as_bytes() }
+            .map(<[u8]>::to_vec)
+            .ok_or(rquickjs::Error::Exception)
     } else if let Ok(ta) = value.get::<TypedArray<'js, u8>>() {
-        Ok(<TypedArray<'js, u8> as AsRef<[u8]>>::as_ref(&ta).to_vec())
+        // Safety: no JS runs while copying the view.
+        unsafe { ta.as_bytes() }
+            .map(<[u8]>::to_vec)
+            .ok_or(rquickjs::Error::Exception)
     } else {
         Err(rquickjs::Error::Exception)
     }

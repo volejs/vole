@@ -163,6 +163,7 @@ impl<'js> ObjectBytes<'js> {
     /// 借用底层字节。
     ///
     /// 如果底层 `ArrayBuffer` 已 detached，会抛出 JS 异常。
+    /// Do not invoke JS or cross an async boundary while retaining this slice.
     pub fn as_bytes(&self, ctx: &Ctx<'js>) -> Result<&[u8]> {
         self.as_bytes_inner().or_throw(ctx)
     }
@@ -175,21 +176,29 @@ impl<'js> ObjectBytes<'js> {
     }
 
     fn as_bytes_inner(&self) -> std::result::Result<&[u8], Rc<str>> {
-        match self {
-            ObjectBytes::U8Array(array) => array.as_bytes(),
-            ObjectBytes::I8Array(array) => array.as_bytes(),
-            ObjectBytes::U16Array(array) => array.as_bytes(),
-            ObjectBytes::I16Array(array) => array.as_bytes(),
-            ObjectBytes::U32Array(array) => array.as_bytes(),
-            ObjectBytes::I32Array(array) => array.as_bytes(),
-            ObjectBytes::U64Array(array) => array.as_bytes(),
-            ObjectBytes::I64Array(array) => array.as_bytes(),
-            ObjectBytes::F32Array(array) => array.as_bytes(),
-            ObjectBytes::F64Array(array) => array.as_bytes(),
-            ObjectBytes::DataView(array_buffer, offset, length) => array_buffer
-                .as_bytes()
-                .map(|b| &b[*offset..*offset + *length]),
-            ObjectBytes::Vec(bytes) => Some(bytes.as_ref()),
+        // Safety: access is synchronous. Callers must copy before yielding or
+        // invoking JS, which can mutate, detach or resize the backing store.
+        unsafe {
+            match self {
+                ObjectBytes::U8Array(array) => array.as_bytes(),
+                ObjectBytes::I8Array(array) => array.as_bytes(),
+                ObjectBytes::U16Array(array) => array.as_bytes(),
+                ObjectBytes::I16Array(array) => array.as_bytes(),
+                ObjectBytes::U32Array(array) => array.as_bytes(),
+                ObjectBytes::I32Array(array) => array.as_bytes(),
+                ObjectBytes::U64Array(array) => array.as_bytes(),
+                ObjectBytes::I64Array(array) => array.as_bytes(),
+                ObjectBytes::F32Array(array) => array.as_bytes(),
+                ObjectBytes::F64Array(array) => array.as_bytes(),
+                ObjectBytes::DataView(array_buffer, offset, length) => {
+                    array_buffer.as_bytes().and_then(|bytes| {
+                        offset
+                            .checked_add(*length)
+                            .and_then(|end| bytes.get(*offset..end))
+                    })
+                }
+                ObjectBytes::Vec(bytes) => Some(bytes.as_ref()),
+            }
         }
         .ok_or(ERROR_MSG_ARRAY_BUFFER_DETACHED.into())
     }

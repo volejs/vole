@@ -7,19 +7,22 @@ pub(crate) fn value_to_bytes<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<
 
 pub(crate) fn value_as_bytes<'js>(value: &Value<'js>) -> Option<Vec<u8>> {
     if let Ok(ta) = value.get::<TypedArray<'js, u8>>() {
-        if let Some(bytes) = ta.as_bytes() {
+        // Safety: copy immediately, before any JS property access.
+        if let Some(bytes) = unsafe { ta.as_bytes() } {
             return Some(bytes.to_vec());
         }
     }
     if let Ok(ab) = value.get::<ArrayBuffer<'js>>() {
-        return Some(ab.as_bytes().unwrap_or_default().to_vec());
+        // Safety: the borrowed bytes are copied before returning.
+        return Some(unsafe { ab.as_bytes() }.unwrap_or_default().to_vec());
     }
     if let Some(obj) = value.as_object() {
         if let Ok(buffer_val) = obj.get::<&str, Value>("buffer") {
             if let Ok(ab) = buffer_val.get::<ArrayBuffer<'js>>() {
                 let offset = obj.get::<&str, i64>("byteOffset").unwrap_or(0).max(0) as usize;
                 let length = obj.get::<&str, i64>("byteLength").unwrap_or(0).max(0) as usize;
-                let bytes = ab.as_bytes().unwrap_or_default();
+                // All JS property access above is complete before borrowing.
+                let bytes = unsafe { ab.as_bytes() }.unwrap_or_default();
                 if offset < bytes.len() {
                     let end = (offset + length).min(bytes.len());
                     return Some(bytes[offset..end].to_vec());

@@ -234,7 +234,10 @@ async fn send_stream<'js>(
                     // Per fetch spec, stream chunks must be Uint8Array. Anything
                     // else (ArrayBuffer, Blob, String, null, etc.) is an error.
                     let bytes = match rquickjs::TypedArray::<u8>::from_value(value) {
-                        Ok(typed_array) => typed_array.as_bytes().map(Bytes::copy_from_slice),
+                        // Safety: own the bytes before awaiting the channel send.
+                        Ok(typed_array) => {
+                            unsafe { typed_array.as_bytes() }.map(Bytes::copy_from_slice)
+                        }
                         Err(_) => {
                             let _ = err_tx
                                 .send("Failed to read body: chunk is not a Uint8Array".into());
@@ -661,9 +664,9 @@ enum RequestBody<'js> {
 
 impl<'js> RequestBody<'js> {
     fn from_bytes(ctx: Ctx<'js>, object_bytes: ObjectBytes<'js>) -> Result<Self> {
-        //this is safe since we hold on to ObjectBytes
-        let raw_bytes: &'static [u8] = unsafe { std::mem::transmute(object_bytes.as_bytes(&ctx)?) };
-        let body = Full::from(Bytes::from_static(raw_bytes));
+        // Holding a JS owner does not prevent detachment or resizing while an
+        // HTTP request is pending. Own the bytes before crossing that boundary.
+        let body = Full::from(Bytes::copy_from_slice(object_bytes.as_bytes(&ctx)?));
         Ok(Self::Static { object_bytes, body })
     }
 }
@@ -801,10 +804,8 @@ fn get_fetch_options<'js>(
                         let blob_ref = blob.borrow();
                         let mime = blob_ref.mime_type();
                         let ct = if mime.is_empty() { None } else { Some(mime) };
-                        // Zero-copy: borrow the Blob's ArrayBuffer instead of
-                        // materialising a Vec. `RequestBody::from_bytes` holds
-                        // the `ObjectBytes` alive for the duration of the
-                        // request, keeping the ArrayBuffer pinned.
+                        // Borrow here; RequestBody::from_bytes copies into an
+                        // HTTP-owned body before the request yields.
                         let ab = blob_ref.array_buffer_ref();
                         let len = ab.len();
                         (ObjectBytes::DataView(ab, 0, len), ct)
