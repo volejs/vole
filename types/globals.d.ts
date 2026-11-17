@@ -20,6 +20,12 @@
  * API set. Prefer promises or `queueMicrotask` for portable Web API code.
  */
 declare global {
+  // Supplement DOM libraries that do not yet include Body.textStream().
+  interface Body {
+    /** Decode the body as a stream of UTF-8 text chunks. */
+    textStream(): ReadableStream<string>;
+  }
+
   /**
    * Schedule a callback to run after the current turn of the event loop.
    *

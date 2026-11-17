@@ -61,10 +61,16 @@ function makeTestContext(resolve, reject) {
     add_cleanup(fn) {
       cleanups.push(fn);
     },
-    async cleanup() {
-      while (cleanups.length > 0) {
-        await cleanups.pop()();
+    cleanup() {
+      const results = [];
+      for (const cleanup of cleanups.splice(0)) {
+        try {
+          results.push(cleanup());
+        } catch (error) {
+          results.push(Promise.reject(error));
+        }
       }
+      return Promise.all(results);
     },
     step(fn) {
       return fn();
@@ -112,7 +118,22 @@ globalThis.setup = function setup(fn) {
 globalThis.done = function done() {};
 
 globalThis.test = function test(fn, name) {
-  registerWptTest(name, (t) => fn.call(t, t));
+  const t = makeTestContext();
+  let failed = false;
+  let error;
+  // WPT synchronous tests must run before subsequent top-level side effects.
+  try {
+    fn.call(t, t);
+  } catch (err) {
+    failed = true;
+    error = err;
+  }
+  const cleanup = t.cleanup();
+  cleanup.catch(() => {});
+  registerWptTest(name, async () => {
+    await cleanup;
+    if (failed) throw error;
+  }, t);
 };
 
 globalThis.promise_test = function promise_test(fn, name) {
@@ -148,6 +169,12 @@ globalThis.assert_true = function assert_true(actual, message) {
 
 globalThis.assert_false = function assert_false(actual, message) {
   if (actual !== false) fail(`assert_false failed${formatMessage(message)}; got ${actual}`);
+};
+
+globalThis.assert_greater_than = function assert_greater_than(actual, expected, message) {
+  if (!(actual > expected)) {
+    fail(`assert_greater_than failed${formatMessage(message)}; expected ${actual} > ${expected}`);
+  }
 };
 
 globalThis.assert_equals = function assert_equals(actual, expected, message) {
@@ -207,4 +234,14 @@ globalThis.promise_rejects_js = async function promise_rejects_js(_t, errorConst
     fail(`promise_rejects_js failed${formatMessage(message)}; got ${err && err.constructor && err.constructor.name}`);
   }
   fail(`promise_rejects_js failed${formatMessage(message)}; promise resolved`);
+};
+
+globalThis.promise_rejects_exactly = async function promise_rejects_exactly(_t, expected, promise, message) {
+  try {
+    await promise;
+  } catch (actual) {
+    assert_equals(actual, expected, message);
+    return;
+  }
+  fail(`promise_rejects_exactly failed${formatMessage(message)}; promise resolved`);
 };

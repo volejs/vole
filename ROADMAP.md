@@ -49,8 +49,8 @@
 | API        | 状态 | 说明                                                          |
 | ---------- | :--: | ------------------------------------------------------------- |
 | `fetch`    |  ✅  | GET/POST/Headers/body                                         |
-| `Request`  |  ✅  | 含 mode/credentials/cache/redirect/referrer/integrity/clone() |
-| `Response` |  ✅  | text/json/arrayBuffer/blob + error()/redirect() 静态方法      |
+| `Request`  |  ✅  | 含 mode/credentials/cache/redirect/referrer/integrity/clone()/textStream() |
+| `Response` |  ✅  | text/textStream/json/arrayBuffer/blob + error()/redirect() 静态方法 |
 | `Headers`  |  ✅  | 大小写不敏感键，含 getSetCookie()                             |
 | `FormData` |  ✅  | append/delete/get/getAll/has/set/entries/keys/values/forEach  |
 

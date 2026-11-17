@@ -90,6 +90,7 @@ export class Server {
     this._handlerId = registerHandler(this.handler);
     const info = await __std_http_serve(this.hostname, this.port, this._handlerId);
     this._id = info._id;
+    this.port = info.port;
   }
 
   async shutdown() {

@@ -1,3 +1,3 @@
 import { registerWptSuite } from "../runner.js";
 
-registerWptSuite("fetch-request-response");
+await registerWptSuite("fetch-request-response");

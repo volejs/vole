@@ -387,6 +387,18 @@ impl<'js> Request<'js> {
         self.agent.clone()
     }
 
+    pub fn text_stream(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
+        if self.body_used() {
+            return Err(Exception::throw_type(&ctx, "Body is already read"));
+        }
+        let body = self.body(ctx.clone())?;
+        let result = crate::body_helpers::create_text_stream(&ctx, body.clone())?;
+        if !body.is_null() {
+            *self.body_stream.write().unwrap() = Some(body);
+        }
+        Ok(result)
+    }
+
     pub fn text(&self, ctx: Ctx<'js>) -> Result<Promise<'js>> {
         let body = match self.take_body_sync(&ctx) {
             Ok(b) => b,

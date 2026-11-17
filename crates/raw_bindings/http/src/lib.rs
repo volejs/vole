@@ -69,13 +69,6 @@ fn http_serve<'js>(
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
 
         let server_id = next_id();
-        servers().lock().unwrap().insert(
-            server_id,
-            ServerHandle {
-                shutdown: shutdown_tx,
-            },
-        );
-
         // Start the axum server in a dedicated tokio task.
         let listener = match tokio::net::TcpListener::bind(&addr).await {
             Ok(l) => l,
@@ -86,11 +79,25 @@ fn http_serve<'js>(
             }
         };
 
+        let bound_port = match listener.local_addr() {
+            Ok(address) => address.port(),
+            Err(error) => {
+                let _ = reject.call::<_, ()>((error.to_string(),));
+                return;
+            }
+        };
+        servers().lock().unwrap().insert(
+            server_id,
+            ServerHandle {
+                shutdown: shutdown_tx,
+            },
+        );
         let axum_handle = tokio::spawn(run_axum_server(listener, req_tx));
 
         // Resolve the promise immediately with the server id.
         let result = Object::new(ctx_clone.clone()).unwrap();
         let _ = result.set("_id", server_id);
+        let _ = result.set("port", bound_port);
         let _ = resolve.call::<_, ()>((result,));
 
         // Process incoming HTTP requests by delegating to the JS handler.
@@ -249,7 +256,8 @@ async fn handle_request<'js>(
         let headers: Vec<Vec<String>> = obj.get("headers")?;
         let body_ta: TypedArray<u8> = obj.get("body")?;
         let body = if let Some(raw) = body_ta.as_raw() {
-            unsafe { std::slice::from_raw_parts(raw.ptr.as_ptr(), raw.len) }.to_vec()
+            // Safety: copy/use the bytes synchronously before JS can run again.
+            unsafe { std::slice::from_raw_parts(raw.cast::<u8>().as_ptr(), raw.len()) }.to_vec()
         } else {
             Vec::new()
         };

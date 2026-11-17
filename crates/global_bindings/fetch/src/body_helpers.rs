@@ -164,6 +164,26 @@ pub(crate) fn strip_bom<'a>(bytes: impl Into<Cow<'a, [u8]>>) -> Cow<'a, [u8]> {
     }
 }
 
+/// Pipe a usable body through a UTF-8 decoder without buffering the body.
+pub(crate) fn create_text_stream<'js>(ctx: &Ctx<'js>, body: Value<'js>) -> Result<Value<'js>> {
+    let stream = body
+        .as_object()
+        .and_then(Class::<ReadableStream>::from_object);
+    if let Some(stream) = &stream {
+        validate_stream_usable(ctx, stream, "decode body")?;
+    }
+    let decode: Function = ctx.eval(
+        "body => body === null ? new ReadableStream({start(c) {c.close();}}) : ReadableStream.prototype.pipeThrough.call(body, new TextDecoderStream())",
+    )?;
+    let result = decode.call((body,))?;
+    if let Some(stream) = stream {
+        // Piping acquires a reader synchronously, but its first read can be a
+        // microtask. Body consumption must already be observable on return.
+        stream.borrow_mut().disturbed = true;
+    }
+    Ok(result)
+}
+
 /// Returns true if the cached body stream has been disturbed (read from).
 pub(crate) fn is_body_stream_disturbed(body_stream: &RwLock<Option<Value<'_>>>) -> bool {
     if let Some(stream_value) = body_stream.read().unwrap().as_ref() {

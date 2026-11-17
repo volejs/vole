@@ -7,7 +7,7 @@
 declare module "vole:http" {
   /** Server binding options. */
   export interface ServerOptions {
-    /** TCP port to bind. Defaults to `8080`. */
+    /** TCP port to bind. Use `0` for an available port. Defaults to `8080`. */
     port?: number;
     /** Hostname or IP address to bind. Defaults to `0.0.0.0`. */
     hostname?: string;
@@ -27,7 +27,7 @@ declare module "vole:http" {
     constructor(handler: ServerHandler, options?: ServerOptions);
     /** Handler invoked for each incoming request. */
     readonly handler: ServerHandler;
-    /** Configured TCP port. */
+    /** Configured port; the actual bound port after `listen()`. */
     readonly port: number;
     /** Configured bind hostname. */
     readonly hostname: string;

@@ -4,7 +4,19 @@
 
 ## Scope
 
-This adapter intentionally starts with self-contained tests only. Browser/server-backed tests that require the WPT HTTP server, DOM, navigation, XMLHttpRequest, service workers, or browser security state should stay out of the allowlist until vole has a dedicated adapter for that area.
+The adapter runs self-contained tests and tests backed by static HTTP fixtures.
+Each suite starts a local `vole:http` server on `127.0.0.1` with an automatically
+allocated port and closes it in the suite's `afterAll` hook. Await
+`registerWptSuite(name)` when defining a suite.
+
+Each upstream file receives a lexical `location` and `fetch`; relative fetch URLs
+resolve against that file's URL. Runtime-global `fetch` is unchanged and still
+requires absolute URLs. Fixtures are served from `third_party/wpt` with content
+types and GET/HEAD support. Missing files return 404, decoded traversal paths
+return 403, and unsupported dynamic handlers (`.py`, `.asis`, `.sub.*`) return
+501. This is not a replacement for the complete upstream WPT server: Python
+handlers, template substitution, `.headers` sidecars, HTTPS, CORS/browser
+security state, DOM, and navigation remain outside this adapter's scope.
 
 Current suites:
 
@@ -18,20 +30,19 @@ vole test tests/wpt/suites/url_test.js
 
 - `harness.js` provides a small `testharness.js` compatibility layer on top of `vole:test`.
 - `runner.js` loads WPT files listed by a suite and registers their tests with `vole:test`.
+- `http.js` provides the local static-fixture server and per-file HTTP environment.
 - `suites/*.txt` are allowlists of upstream WPT files, relative to `third_party/wpt`.
 - `expected-failures.txt` lists known failures without modifying upstream WPT files.
 
 ## Excluded tests
 
 Do not add browser-only tests to stable suites. This includes tests that need
-`document`, `iframe`, navigation, service workers, XMLHttpRequest, or the WPT
-HTTP server.
+`document`, `iframe`, navigation, service workers, XMLHttpRequest, or dynamic WPT
+server behavior not supported by the static-fixture adapter.
 
-Some fetch stream tests currently pass their JS assertions but trigger a
-QuickJS GC assertion during runtime shutdown. Keep those commented in the suite
-with a reason until the underlying lifetime/trace issue is fixed. These are not
-represented as expected failures because the process abort happens after the
-test has already passed.
+An excluded stream test must not be re-enabled solely because its assertions
+pass: also check process shutdown for GC/lifetime failures. A process abort must
+not be represented as an expected assertion failure.
 
 ## Expected failures
 

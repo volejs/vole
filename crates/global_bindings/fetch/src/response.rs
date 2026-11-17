@@ -416,6 +416,19 @@ impl<'js> Response<'js> {
         false
     }
 
+    pub fn text_stream(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
+        if self.body_used() {
+            return Err(Exception::throw_type(&ctx, "Body is already read"));
+        }
+        let body = self.body(ctx.clone())?;
+        let result = body_helpers::create_text_stream(&ctx, body.clone())?;
+        if !body.is_null() {
+            *self.body_stream.write().unwrap() = Some(body);
+            self.body_consumed.store(true, Ordering::Release);
+        }
+        Ok(result)
+    }
+
     pub(crate) fn text(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> Result<Promise<'js>> {
         mark_consumed(&this.0);
         let class = this.0.clone();
