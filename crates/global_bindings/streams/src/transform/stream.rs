@@ -212,7 +212,16 @@ pub(crate) fn sink_write_algorithm<'js>(
             return vole_core::promise::upon_promise::<Value<'js>, _>(
                 ctx.clone(),
                 bp_promise,
-                move |ctx, _| {
+                move |ctx, result| {
+                    if let Err(reason) = result {
+                        return Err(ctx.throw(reason));
+                    }
+                    let writable = sc.borrow().writable.clone();
+                    if let Some(error) =
+                        writable.and_then(|writable| writable.borrow().stored_error())
+                    {
+                        return Err(ctx.throw(error));
+                    }
                     let p = controller::transform_stream_default_controller_perform_transform(
                         ctx.clone(),
                         &sc,
@@ -288,7 +297,8 @@ pub(crate) fn sink_abort_algorithm<'js>(
     controller_class: &TransformStreamDefaultControllerClass<'js>,
     reason: Value<'js>,
 ) -> Result<Promise<'js>> {
-    let cancel_promise = controller::perform_cancel(ctx.clone(), controller_class, reason)?;
+    let stream = controller_class.borrow().stream.clone();
+    let cancel_promise = controller::perform_cancel(ctx.clone(), controller_class, reason.clone())?;
 
     let cc = controller_class.clone();
     vole_core::promise::upon_promise::<Value<'js>, _>(
@@ -297,8 +307,14 @@ pub(crate) fn sink_abort_algorithm<'js>(
         move |ctx, result| {
             cc.borrow_mut().clear_algorithms();
             match result {
-                Ok(_) => Ok(Value::new_undefined(ctx)),
-                Err(r) => Err(ctx.throw(r)),
+                Ok(_) => {
+                    controller::transform_stream_error(ctx.clone(), &stream, reason)?;
+                    Ok(Value::new_undefined(ctx))
+                }
+                Err(r) => {
+                    controller::transform_stream_error(ctx.clone(), &stream, r.clone())?;
+                    Err(ctx.throw(r))
+                }
             }
         },
     )

@@ -745,6 +745,20 @@ impl<'js> WritableStream<'js> {
         self.writer.clone().map(OwnedBorrowMut::from_class)
     }
 
+    pub(crate) fn error_stream(
+        ctx: Ctx<'js>,
+        stream: Class<'js, Self>,
+        reason: Value<'js>,
+    ) -> Result<()> {
+        if !matches!(stream.borrow().state, WritableStreamState::Writable) {
+            return Ok(());
+        }
+        let objects =
+            WritableStreamObjects::from_stream(OwnedBorrowMut::from_class(stream)).refresh_writer();
+        Self::writable_stream_start_erroring(ctx, objects, reason)?;
+        Ok(())
+    }
+
     pub(crate) fn stored_error(&self) -> Option<Value<'js>> {
         match self.state {
             WritableStreamState::Erroring(ref stored_error)

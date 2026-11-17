@@ -1,5 +1,5 @@
 use rquickjs::context::EvalOptions;
-use rquickjs::{AsyncContext, AsyncRuntime, Ctx, FromJs, Function, Promise, Value};
+use rquickjs::{AsyncContext, AsyncRuntime, Ctx, FromJs, Promise, Value};
 use std::path::Path;
 use std::time::Duration;
 use vole_core::until::{UntilRegistry, WaitUntilError};
@@ -61,11 +61,9 @@ impl Vm {
         runtime
             .set_host_promise_rejection_tracker(Some(Box::new(
                 move |ctx: Ctx<'_>, promise: Value<'_>, reason: Value<'_>, is_handled: bool| {
-                    if let Ok(dispatch) =
-                        ctx.globals().get::<_, Function>("__voleDispatchRejection")
-                    {
-                        let _ = dispatch.call::<_, bool>((promise, reason, is_handled));
-                    }
+                    let _ = vole_global_events::dispatch_rejection_event(
+                        &ctx, promise, reason, is_handled,
+                    );
                 },
             )))
             .await;

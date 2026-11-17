@@ -5,9 +5,11 @@ function delay(ms) {
 }
 
 test("ReadableStreamDefaultController.desiredSize respects highWaterMark", () => {
+  let controller;
   const stream = new ReadableStream(
     {
-      start(controller) {
+      start(c) {
+        controller = c;
         controller.enqueue("a");
         controller.enqueue("b");
       },
@@ -15,16 +17,18 @@ test("ReadableStreamDefaultController.desiredSize respects highWaterMark", () =>
     { highWaterMark: 3 }
   );
 
-  const controller = stream._controller;
+
   if (controller.desiredSize !== 1) {
     throw new Error("expected desiredSize 1, got " + controller.desiredSize);
   }
 });
 
 test("ReadableStreamDefaultController.desiredSize uses size function", () => {
+  let controller;
   const stream = new ReadableStream(
     {
-      start(controller) {
+      start(c) {
+        controller = c;
         controller.enqueue("ab");
         controller.enqueue("c");
       },
@@ -35,7 +39,7 @@ test("ReadableStreamDefaultController.desiredSize uses size function", () => {
     }
   );
 
-  const controller = stream._controller;
+
   if (controller.desiredSize !== 7) {
     throw new Error("expected desiredSize 7, got " + controller.desiredSize);
   }

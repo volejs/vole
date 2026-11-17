@@ -13,7 +13,10 @@ test("BYOB reader reads bytes from a byte stream", async () => {
   const view = new Uint8Array(10);
   const { done, value } = await reader.read(view);
   if (done) throw new Error("expected not done");
-  if (value !== view) throw new Error("expected same view object");
+  if (view.buffer.byteLength !== 0) throw new Error("input buffer was not transferred");
+  if (!(value instanceof Uint8Array) || value.byteLength !== 3) {
+    throw new Error("expected a Uint8Array covering the bytes read");
+  }
   if (value[0] !== 1 || value[1] !== 2 || value[2] !== 3) {
     throw new Error("unexpected bytes: " + Array.from(value).join(","));
   }
@@ -60,7 +63,9 @@ test("ReadableByteStreamController.respond resolves pending BYOB read", async ()
   const reader = stream.getReader({ mode: "byob" });
   const view = new Uint8Array(8);
   const p = reader.read(view);
-  controller.respond(3);
+  const request = controller.byobRequest;
+  request.view.set([1, 2, 3]);
+  request.respond(3);
 
   const { done, value } = await p;
   if (done) throw new Error("expected not done");
@@ -79,12 +84,15 @@ test("ReadableByteStreamController.respondWithNewView resolves read", async () =
   const reader = stream.getReader({ mode: "byob" });
   const original = new Uint8Array(8);
   const p = reader.read(original);
-  const newView = new Uint8Array(original.buffer, 0, 4);
-  controller.respondWithNewView(newView);
+  const request = controller.byobRequest;
+  const newView = new Uint8Array(request.view.buffer, request.view.byteOffset, 4);
+  newView.set([1, 2, 3, 4]);
+  request.respondWithNewView(newView);
 
   const { done, value } = await p;
   if (done) throw new Error("expected not done");
-  if (value !== newView) throw new Error("expected new view");
+  if (original.buffer.byteLength !== 0) throw new Error("input buffer was not transferred");
+  if (value[0] !== 1 || value[3] !== 4) throw new Error("response bytes were not preserved");
   if (value.byteLength !== 4) throw new Error("expected byteLength 4");
 });
 
@@ -161,7 +169,7 @@ test("Canceling byte stream invokes source cancel with reason", async () => {
   });
 
   const reader = stream.getReader({ mode: "byob" });
-  await stream.cancel("bye");
+  await reader.cancel("bye");
   if (cancelReason !== "bye") throw new Error("bad cancel reason: " + cancelReason);
 });
 
@@ -186,19 +194,27 @@ test("Controller error rejects pending BYOB read", async () => {
   }
 });
 
-test("respond without pending BYOB read throws", () => {
+test("an invalidated BYOB request cannot respond again", async () => {
   let controller;
-  new ReadableStream({
+  const stream = new ReadableStream({
     type: "bytes",
     start(c) {
       controller = c;
     },
   });
-
+  if (controller.byobRequest !== null) throw new Error("expected no pending request");
+  const reader = stream.getReader({ mode: "byob" });
+  const pending = reader.read(new Uint8Array(2));
+  const request = controller.byobRequest;
+  request.view[0] = 42;
+  request.respond(1);
+  const result = await pending;
+  if (result.value[0] !== 42 || request.view !== null) throw new Error("request was not invalidated");
   try {
-    controller.respond(1);
+    request.respond(1);
     throw new Error("expected TypeError");
   } catch (err) {
     if (!(err instanceof TypeError)) throw err;
   }
+  await reader.cancel();
 });

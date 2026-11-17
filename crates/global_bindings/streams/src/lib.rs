@@ -5,6 +5,9 @@ mod transform;
 pub mod utils;
 mod writable;
 
+#[cfg(test)]
+mod tests;
+
 use queuing_strategy::{ByteLengthQueuingStrategy, CountQueuingStrategy};
 use readable::{
     ArrayConstructorPrimordials, IteratorPrimordials, ReadableByteStreamController,

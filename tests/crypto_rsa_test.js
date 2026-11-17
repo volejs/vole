@@ -70,13 +70,13 @@ test("RSA-PSS generateKey, sign and verify", async () => {
 
   const data = new TextEncoder().encode("hello pss");
   const signature = await crypto.subtle.sign(
-    { name: "RSA-PSS", hash: { name: "SHA-256" } },
+    { name: "RSA-PSS", saltLength: 32 },
     keyPair.privateKey,
     data
   );
 
   const valid = await crypto.subtle.verify(
-    { name: "RSA-PSS", hash: { name: "SHA-256" } },
+    { name: "RSA-PSS", saltLength: 32 },
     keyPair.publicKey,
     signature,
     data

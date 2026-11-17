@@ -74,11 +74,12 @@ test("TransformStream pipes data", async () => {
   });
 
   const writer = transform.writable.getWriter();
+  const reader = transform.readable.getReader();
+  const pendingRead = reader.read();
   await writer.write("hello");
   await writer.close();
 
-  const reader = transform.readable.getReader();
-  const { done, value } = await reader.read();
+  const { done, value } = await pendingRead;
   if (done) throw new Error("unexpected done");
   if (value !== "HELLO") throw new Error("unexpected value: " + value);
   const end = await reader.read();
@@ -103,16 +104,18 @@ test("WritableStream closed resolves after writer.close", async () => {
 test("TextEncoderStream encodes chunks", async () => {
   const encoder = new TextEncoderStream();
   const writer = encoder.writable.getWriter();
+  const reader = encoder.readable.getReader();
+  const reading = (async () => {
+    const chunks = [];
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return chunks;
+      chunks.push(value);
+    }
+  })();
   await writer.write("hello");
   await writer.close();
-
-  const reader = encoder.readable.getReader();
-  const chunks = [];
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-  }
+  const chunks = await reading;
 
   const decoded = new TextDecoder().decode(
     chunks.length === 1 ? chunks[0] : new Uint8Array(0),

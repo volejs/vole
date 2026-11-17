@@ -190,8 +190,12 @@ pub(super) fn transform_stream_error<'js>(
 
 pub(super) fn transform_stream_error_writable_and_unblock_write<'js>(
     stream_class: &TransformStreamClass<'js>,
-    _e: Value<'js>,
+    e: Value<'js>,
 ) -> Result<()> {
+    let writable = stream_class.borrow().writable.clone();
+    if let Some(writable) = writable {
+        crate::writable::WritableStream::error_stream(e.ctx().clone(), writable, e)?;
+    }
     let mut stream = stream_class.borrow_mut();
     if let Some(ref controller_class) = stream.controller {
         controller_class.borrow_mut().clear_algorithms();
@@ -249,7 +253,16 @@ pub(super) fn transform_stream_default_controller_perform_transform<'js>(
         }
     };
 
-    Ok(transform_promise)
+    let stream = stream_class.clone();
+    vole_core::promise::upon_promise::<Value<'js>, _>(ctx, transform_promise, move |ctx, result| {
+        match result {
+            Ok(value) => Ok(value),
+            Err(reason) => {
+                transform_stream_error(ctx.clone(), &stream, reason.clone())?;
+                Err(ctx.throw(reason))
+            }
+        }
+    })
 }
 
 pub(super) fn perform_flush<'js>(

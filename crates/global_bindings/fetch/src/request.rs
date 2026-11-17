@@ -81,6 +81,8 @@ pub struct Request<'js> {
 
 impl<'js> Trace<'js> for Request<'js> {
     fn trace<'a>(&self, tracer: rquickjs::class::Tracer<'a, 'js>) {
+        self.signal.trace(tracer);
+        self.agent.trace(tracer);
         if let Some(headers) = &self.headers {
             headers.trace(tracer);
         }

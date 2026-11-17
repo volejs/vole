@@ -77,7 +77,10 @@ export async function run() {
     } catch (e) {
       failed++;
       console.log(`  ✗ ${name}`);
-      console.log(`    ${e.stack || e.message || e}`);
+      const description = String(e);
+      const stack = e?.stack;
+      console.log(`    ${description}`);
+      if (stack && !stack.startsWith(description)) console.log(stack);
     }
   }
 

@@ -185,11 +185,9 @@ test("URLSearchParams get value", () => {
   assertTrue(searchParams.get("topic") === "api");
 });
 
-// This runtime returns undefined for missing keys instead of null.
-// This runtime returns undefined for missing keys.
-test("URLSearchParams get missing returns undefined", () => {
+test("URLSearchParams get missing returns null", () => {
   const searchParams = new URLSearchParams("topic=api&a=1&a=2&a=3");
-  assertUndefined(searchParams.get("foo"));
+  assertEqual(searchParams.get("foo"), null);
 });
 
 test("URLSearchParams getAll values", () => {
@@ -208,12 +206,11 @@ test("URLSearchParams append", () => {
   assertEqual(searchParams.toString(), "topic=api&a=1&a=2&a=3&topic=webdev");
 });
 
-// This runtime encodes spaces as %20 rather than +.
-// This runtime moves replaced keys to the end and encodes spaces as %20.
+// Replacing a parameter preserves its position and uses form-urlencoding.
 test("URLSearchParams set replaces values", () => {
   const searchParams = new URLSearchParams("topic=api&a=1&a=2&a=3");
   searchParams.set("topic", "More webdev");
-  assertEqual(searchParams.toString(), "a=1&a=2&a=3&topic=More%20webdev");
+  assertEqual(searchParams.toString(), "topic=More+webdev&a=1&a=2&a=3");
 });
 
 test("URLSearchParams set new value", () => {

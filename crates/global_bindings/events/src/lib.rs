@@ -20,8 +20,20 @@ pub use message_channel::MessageChannel;
 pub use message_event::MessageEvent;
 pub use message_port::MessagePort;
 
+#[derive(rquickjs::JsLifetime)]
+struct EventDispatchers<'js> {
+    error: Function<'js>,
+    rejection: Function<'js>,
+}
+
 pub fn dispatch_error_event<'js>(ctx: &Ctx<'js>, error: rquickjs::Value<'js>) -> Result<bool> {
-    let dispatch: Function = ctx.globals().get("__voleDispatchError")?;
+    let dispatch = ctx
+        .userdata::<EventDispatchers<'js>>()
+        .ok_or_else(|| {
+            rquickjs::Exception::throw_internal(ctx, "Event dispatchers are not initialized")
+        })?
+        .error
+        .clone();
     dispatch.call((error,))
 }
 
@@ -31,7 +43,13 @@ pub fn dispatch_rejection_event<'js>(
     reason: rquickjs::Value<'js>,
     is_handled: bool,
 ) -> Result<bool> {
-    let dispatch: Function = ctx.globals().get("__voleDispatchRejection")?;
+    let dispatch = ctx
+        .userdata::<EventDispatchers<'js>>()
+        .ok_or_else(|| {
+            rquickjs::Exception::throw_internal(ctx, "Event dispatchers are not initialized")
+        })?
+        .rejection
+        .clone();
     dispatch.call((promise, reason, is_handled))
 }
 
@@ -158,8 +176,8 @@ pub fn init(ctx: &Ctx) -> Result<()> {
     "#,
     )?;
 
-    // Global error/rejection dispatch helpers and EventTarget-style globalThis methods.
-    ctx.eval::<(), _>(
+    // Keep native dispatch callbacks in context userdata, not globalThis.
+    let dispatchers: rquickjs::Array = ctx.eval(
         r#"
 (function() {
     "use strict";
@@ -197,14 +215,12 @@ pub fn init(ctx: &Ctx) -> Result<()> {
         });
     }
 
-    defineHidden("__voleDispatchError", dispatchError);
-    defineHidden("__voleDispatchRejection", dispatchRejection);
     defineHidden("reportError", function(error) {
         dispatchError(error);
     });
 
     const _globalEventTarget = new EventTarget();
-    defineHidden("_globalEventTarget", _globalEventTarget);
+
     defineHidden("addEventListener", function(type, listener, options) {
         return _globalEventTarget.addEventListener(type, listener, options);
     });
@@ -215,9 +231,14 @@ pub fn init(ctx: &Ctx) -> Result<()> {
         return _globalEventTarget.dispatchEvent(event);
     });
     Object.setPrototypeOf(globalThis, EventTarget.prototype);
+    return [dispatchError, dispatchRejection];
 })();
     "#,
     )?;
+    let error = dispatchers.get(0)?;
+    let rejection = dispatchers.get(1)?;
+    ctx.store_userdata(EventDispatchers { error, rejection })
+        .map_err(|_| rquickjs::Exception::throw_internal(ctx, "Cannot store event dispatchers"))?;
 
     Ok(())
 }

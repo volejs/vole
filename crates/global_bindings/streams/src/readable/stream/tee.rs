@@ -1,5 +1,5 @@
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::OnceCell,
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -8,9 +8,9 @@ use rquickjs::{
     ArrayBuffer, Class, Ctx, Error, Function, IntoJs, JsLifetime, Promise, Result, Value,
     class::{OwnedBorrowMut, Trace, Tracer},
     function::Constructor,
-    prelude::{List, OnceFn},
+    prelude::{List, OnceFn, This},
 };
-use vole_core::promise::{ResolveablePromise, upon_promise};
+use vole_core::promise::ResolveablePromise;
 
 use crate::readable::{
     byob_reader::{ReadableStreamBYOBReader, ReadableStreamReadIntoRequest, ViewBytes},
@@ -90,7 +90,280 @@ impl<'js> Trace<'js> for TeeState<'js> {
     }
 }
 
+// Shared cells are JS classes, not Rc<Value>: each owner traces its own
+// Class handle, and each stored JS reference is traced exactly once.
+#[rquickjs::class]
+#[derive(Trace, JsLifetime)]
+struct ByteTeeReaderState<'js> {
+    reader: ReadableStreamReaderClass<'js>,
+}
+
+#[derive(Clone, JsLifetime)]
+struct ByteTeeReader<'js>(Class<'js, ByteTeeReaderState<'js>>);
+
+impl<'js> Trace<'js> for ByteTeeReader<'js> {
+    fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
+        self.0.trace(tracer);
+    }
+}
+
+impl<'js> ByteTeeReader<'js> {
+    fn get(&self) -> ReadableStreamReaderClass<'js> {
+        self.0.borrow().reader.clone()
+    }
+
+    fn replace(&self, reader: ReadableStreamReaderClass<'js>) {
+        self.0.borrow_mut().reader = reader;
+    }
+}
+
+#[rquickjs::class]
+struct ByteTeeReasonState<'js> {
+    value: OnceCell<Value<'js>>,
+}
+
+unsafe impl<'js> JsLifetime<'js> for ByteTeeReasonState<'js> {
+    type Changed<'to> = ByteTeeReasonState<'to>;
+}
+
+impl<'js> Trace<'js> for ByteTeeReasonState<'js> {
+    fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
+        if let Some(value) = self.value.get() {
+            value.trace(tracer);
+        }
+    }
+}
+
+#[derive(Clone, JsLifetime)]
+struct ByteTeeReason<'js>(Class<'js, ByteTeeReasonState<'js>>);
+
+impl<'js> Trace<'js> for ByteTeeReason<'js> {
+    fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
+        self.0.trace(tracer);
+    }
+}
+
+impl<'js> ByteTeeReason<'js> {
+    fn get(&self) -> Option<Value<'js>> {
+        self.0.borrow().value.get().cloned()
+    }
+
+    fn set(&self, reason: Value<'js>) {
+        self.0
+            .borrow()
+            .value
+            .set(reason)
+            .expect("byte tee cancel reason set once");
+    }
+}
+
+#[rquickjs::class]
+pub(crate) struct ByteTeeState<'js> {
+    objects:
+        ReadableStreamClassObjects<'js, ReadableByteStreamControllerOwned<'js>, UndefinedReader>,
+    reader: ByteTeeReader<'js>,
+    reading: Rc<AtomicBool>,
+    read_again_for_branch_1: Rc<AtomicBool>,
+    read_again_for_branch_2: Rc<AtomicBool>,
+    reason_1: ByteTeeReason<'js>,
+    reason_2: ByteTeeReason<'js>,
+    branch_1: OnceCell<ReadableStreamClass<'js>>,
+    branch_2: OnceCell<ReadableStreamClass<'js>>,
+    cancel_promise: ResolveablePromise<'js>,
+}
+
+unsafe impl<'js> JsLifetime<'js> for ByteTeeState<'js> {
+    type Changed<'to> = ByteTeeState<'to>;
+}
+
+impl<'js> Trace<'js> for ByteTeeState<'js> {
+    fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
+        self.objects.trace(tracer);
+        self.reader.trace(tracer);
+        self.reason_1.trace(tracer);
+        self.reason_2.trace(tracer);
+        if let Some(branch) = self.branch_1.get() {
+            branch.trace(tracer);
+        }
+        if let Some(branch) = self.branch_2.get() {
+            branch.trace(tracer);
+        }
+        self.cancel_promise.trace(tracer);
+    }
+}
+
+#[rquickjs::class]
+#[derive(Clone, Trace)]
+struct ByteTeeReaderErrorState<'js> {
+    reader: ByteTeeReader<'js>,
+    objects_1:
+        ReadableStreamClassObjects<'js, ReadableByteStreamControllerOwned<'js>, UndefinedReader>,
+    objects_2:
+        ReadableStreamClassObjects<'js, ReadableByteStreamControllerOwned<'js>, UndefinedReader>,
+    reason_1: ByteTeeReason<'js>,
+    reason_2: ByteTeeReason<'js>,
+    this_reader: ReadableStreamReaderClass<'js>,
+    cancel_promise: ResolveablePromise<'js>,
+}
+
+unsafe impl<'js> JsLifetime<'js> for ByteTeeReaderErrorState<'js> {
+    type Changed<'to> = ByteTeeReaderErrorState<'to>;
+}
+
+fn byte_tee_reader_error<'js>(
+    state: Class<'js, ByteTeeReaderErrorState<'js>>,
+    reason: Value<'js>,
+) -> Result<()> {
+    let state = state.borrow().clone();
+    if !state.reader.get().eq(&state.this_reader) {
+        return Ok(());
+    }
+    ReadableByteStreamController::readable_byte_stream_controller_error(
+        ReadableStreamObjects::from_class_no_reader(state.objects_1).refresh_reader(),
+        reason.clone(),
+    )?;
+    ReadableByteStreamController::readable_byte_stream_controller_error(
+        ReadableStreamObjects::from_class_no_reader(state.objects_2).refresh_reader(),
+        reason,
+    )?;
+    if state.reason_1.get().is_none() || state.reason_2.get().is_none() {
+        state.cancel_promise.resolve_undefined()?;
+    }
+    Ok(())
+}
+
+fn byte_tee_branch<'js>(
+    stream: ReadableStreamClass<'js>,
+) -> ReadableByteStreamObjects<'js, UndefinedReader> {
+    let stream = OwnedBorrowMut::from_class(stream);
+    let controller = match &stream.controller {
+        ReadableStreamControllerClass::ReadableStreamByteController(controller) => {
+            OwnedBorrowMut::from_class(controller.clone())
+        }
+        _ => unreachable!("byte tee branch must have a byte controller"),
+    };
+    ReadableStreamObjects::new_byte(stream, controller)
+}
+
+pub(super) fn byte_tee_pull_algorithm<'js>(
+    ctx: Ctx<'js>,
+    state: Class<'js, ByteTeeState<'js>>,
+    branch: usize,
+) -> Result<Promise<'js>> {
+    let (
+        objects,
+        reader,
+        reading,
+        again_1,
+        again_2,
+        reason_1,
+        reason_2,
+        branch_1,
+        branch_2,
+        cancel,
+    ) = {
+        let state = state.borrow();
+        (
+            state.objects.clone(),
+            state.reader.clone(),
+            state.reading.clone(),
+            state.read_again_for_branch_1.clone(),
+            state.read_again_for_branch_2.clone(),
+            state.reason_1.clone(),
+            state.reason_2.clone(),
+            state
+                .branch_1
+                .get()
+                .expect("byte tee branch 1 initialized")
+                .clone(),
+            state
+                .branch_2
+                .get()
+                .expect("byte tee branch 2 initialized")
+                .clone(),
+            state.cancel_promise.clone(),
+        )
+    };
+    let objects = ReadableStreamObjects::from_class(objects);
+    let branch_1 = byte_tee_branch(branch_1);
+    let branch_2 = byte_tee_branch(branch_2);
+    if branch == 0 {
+        ReadableStream::readable_byte_stream_pull_1_algorithm(
+            ctx, objects, reader, reading, again_1, again_2, reason_1, reason_2, branch_1,
+            branch_2, cancel,
+        )
+    } else {
+        ReadableStream::readable_byte_stream_pull_2_algorithm(
+            ctx, objects, reader, reading, again_1, again_2, reason_1, reason_2, branch_1,
+            branch_2, cancel,
+        )
+    }
+}
+
+pub(super) fn byte_tee_cancel_algorithm<'js>(
+    ctx: Ctx<'js>,
+    state: Class<'js, ByteTeeState<'js>>,
+    reason: Value<'js>,
+    branch: usize,
+) -> Result<Promise<'js>> {
+    let (objects, reader, reasons, cancel) = {
+        let state = state.borrow();
+        (
+            state.objects.clone(),
+            state.reader.clone(),
+            [state.reason_1.clone(), state.reason_2.clone()],
+            state.cancel_promise.clone(),
+        )
+    };
+    reasons[branch].set(reason.clone());
+    if let Some(other_reason) = reasons[1 - branch].get() {
+        let reason = if branch == 0 {
+            List((reason, other_reason))
+        } else {
+            List((other_reason, reason))
+        };
+        let objects = ReadableStreamObjects::from_class(objects)
+            .set_reader(ReadableStreamReaderOwned::from_class(reader.get()));
+        let (result, _) =
+            ReadableStream::readable_stream_cancel(ctx.clone(), objects, reason.into_js(&ctx)?)?;
+        cancel.resolve(result)?;
+    }
+    Ok(cancel.promise)
+}
+
 type ReadableStreamPair<'js> = (ReadableStreamClass<'js>, ReadableStreamClass<'js>);
+
+fn tee_reader_error<'js>(state: Class<'js, TeeState<'js>>, reason: Value<'js>) -> Result<()> {
+    let (branch_1, branch_2, cancel_promise, should_resolve) = {
+        let state = state.borrow();
+        (
+            state
+                .branch_1
+                .get()
+                .expect("tee branch 1 initialized")
+                .clone(),
+            state
+                .branch_2
+                .get()
+                .expect("tee branch 2 initialized")
+                .clone(),
+            state.cancel_promise.clone(),
+            state.reason_1.get().is_none() || state.reason_2.get().is_none(),
+        )
+    };
+    ReadableStreamDefaultController::readable_stream_default_controller_error(
+        ReadableStreamObjects::from_class_no_reader(branch_1).refresh_reader(),
+        reason.clone(),
+    )?;
+    ReadableStreamDefaultController::readable_stream_default_controller_error(
+        ReadableStreamObjects::from_class_no_reader(branch_2).refresh_reader(),
+        reason,
+    )?;
+    if should_resolve {
+        cancel_promise.resolve_undefined()?;
+    }
+    Ok(())
+}
 
 impl<'js> ReadableStream<'js> {
     pub(super) fn readable_stream_tee<C: ReadableStreamController<'js>>(
@@ -216,50 +489,25 @@ impl<'js> ReadableStream<'js> {
             objects
         };
 
-        upon_promise(
-            ctx.clone(),
-            objects_class
-                .reader
-                .borrow()
-                .generic
-                .closed_promise
-                .promise
-                .clone(),
-            {
-                let tee_state = tee_state.clone();
-                let branch_1_objects = branch_1_objects.clone();
-                let branch_2_objects = branch_2_objects.clone();
-                move |_, result| match result {
-                    Ok(()) => Ok(()),
-                    // Upon rejection of reader.[[closedPromise]] with reason r,
-                    Err(reason) => {
-                        // Perform ! ReadableStreamDefaultControllerError(branch1.[[controller]], r).
-                        let objects_1 =
-                            ReadableStreamObjects::from_class_no_reader(branch_1_objects)
-                                .refresh_reader();
-                        ReadableStreamDefaultController::readable_stream_default_controller_error(
-                            objects_1,
-                            reason.clone(),
-                        )?;
-
-                        // Perform ! ReadableStreamDefaultControllerError(branch2.[[controller]], r).
-                        let objects_2 =
-                            ReadableStreamObjects::from_class_no_reader(branch_2_objects)
-                                .refresh_reader();
-                        ReadableStreamDefaultController::readable_stream_default_controller_error(
-                            objects_2, reason,
-                        )?;
-                        // If canceled1 is false or canceled2 is false, resolve cancelPromise with undefined.
-                        let state = tee_state.borrow();
-                        if state.reason_1.get().is_none() || state.reason_2.get().is_none() {
-                            state.cancel_promise.resolve_undefined()?;
-                        }
-
-                        Ok(())
-                    }
-                }
-            },
-        )?;
+        let closed = objects_class
+            .reader
+            .borrow()
+            .generic
+            .closed_promise
+            .promise
+            .clone();
+        let handler = Function::new(ctx.clone(), tee_reader_error)?;
+        // JS captures are visible to QuickJS GC; a Rust closure capturing the
+        // state would root the reader's own closed promise and leak this cycle.
+        let bind: Function = ctx.eval("(handler, state) => reason => handler(state, reason)")?;
+        let on_rejected: Function = bind.call((handler, tee_state))?;
+        let then = objects_class
+            .stream
+            .borrow()
+            .promise_primordials
+            .promise_prototype_then
+            .clone();
+        let _: Promise = then.call((This(closed), rquickjs::Undefined, on_rejected))?;
 
         Ok((
             (branch_1_objects.stream, branch_2_objects.stream),
@@ -508,239 +756,100 @@ impl<'js> ReadableStream<'js> {
         ReadableStreamPair<'js>,
         ReadableByteStreamObjects<'js, UndefinedReader>,
     )> {
-        // Let reader be ? AcquireReadableStreamDefaultReader(stream).
         let (stream, reader) = ReadableStreamReaderClass::acquire_readable_stream_default_reader(
             ctx.clone(),
             objects.stream,
         )?;
         objects.stream = stream;
-        let reader: Rc<RefCell<ReadableStreamReaderClass<'js>>> =
-            Rc::new(RefCell::new(reader.into()));
-        // Let reading be false.
-        let reading = Rc::new(AtomicBool::new(false));
-        // Let readAgainForBranch1 be false.
-        let read_again_for_branch_1 = Rc::new(AtomicBool::new(false));
-        // Let readAgainForBranch2 be false.
-        let read_again_for_branch_2 = Rc::new(AtomicBool::new(false));
-        // Let canceled1 be false.
-        // Let canceled2 be false.
-        // Let reason1 be undefined.
-        let reason_1 = Rc::new(OnceCell::new());
-        // Let reason2 be undefined.
-        let reason_2 = Rc::new(OnceCell::new());
-        // Let branch1 be undefined.
-        let branch_1: Rc<OnceCell<Class<'js, Self>>> = Rc::new(OnceCell::new());
-        // Let branch2 be undefined.
-        let branch_2: Rc<OnceCell<Class<'js, Self>>> = Rc::new(OnceCell::new());
-        // Let cancelPromise be a new promise.
-        let cancel_promise = ResolveablePromise::new(&ctx)?;
-
         let objects_class = objects.into_inner();
-
-        // Let pull1Algorithm be the following steps:
-        let pull_1_algorithm = PullAlgorithm::from_fn({
-            let objects_class = objects_class.clone();
-            let reader = reader.clone();
-            let reading = reading.clone();
-            let read_again_for_branch_1 = read_again_for_branch_1.clone();
-            let read_again_for_branch_2 = read_again_for_branch_2.clone();
-            let reason_1 = reason_1.clone();
-            let reason_2 = reason_2.clone();
-            let branch_1 = branch_1.clone();
-            let branch_2 = branch_2.clone();
-            let cancel_promise = cancel_promise.clone();
-            move |ctx, branch_1_controller| {
-                let objects = ReadableStreamObjects::from_class(objects_class.clone());
-
-                let branch_1_controller = OwnedBorrowMut::from_class(match branch_1_controller {
-                    ReadableStreamControllerClass::ReadableStreamByteController(c) => c,
-                    _ => panic!(
-                        "ReadableByteStream tee pull1 algorithm called without branch1 having a byte controller"
-                    ),
-                });
-
-                let branch_2 = OwnedBorrowMut::from_class(branch_2.get().cloned().expect("ReadableByteStream tee pull1 algorithm called without branch2 being initialised"));
-                let branch_2_controller = match branch_2.controller {
-                    ReadableStreamControllerClass::ReadableStreamByteController(ref c) => {
-                        OwnedBorrowMut::from_class(c.clone())
-                    }
-                    _ => {
-                        panic!(
-                            "ReadableByteStream tee pull1 algorithm called without branch2 having a byte controller"
-                        )
-                    }
-                };
-
-                Self::readable_byte_stream_pull_1_algorithm(
-                        ctx,
-                        objects,
-                        reader.clone(),
-                        reading.clone(),
-                        read_again_for_branch_1.clone(),
-                        read_again_for_branch_2.clone(),
-                        reason_1.clone(),
-                        reason_2.clone(),
-                        ReadableStreamObjects::new_byte(OwnedBorrowMut::from_class(branch_1.get().cloned().expect("ReadableByteStream tee pull1 algorithm called without branch1 being initialised")), branch_1_controller) ,
-                        ReadableStreamObjects::new_byte(branch_2, branch_2_controller),
-                        cancel_promise.clone(),
-                    )
-            }
-        });
-
-        // Let pull2Algorithm be the following steps:
-        let pull_2_algorithm = PullAlgorithm::from_fn({
-            let objects_class = objects_class.clone();
-            let reader = reader.clone();
-            let reading = reading.clone();
-            let read_again_for_branch_1 = read_again_for_branch_1.clone();
-            let read_again_for_branch_2 = read_again_for_branch_2.clone();
-            let reason_1 = reason_1.clone();
-            let reason_2 = reason_2.clone();
-            let branch_1 = branch_1.clone();
-            let branch_2 = branch_2.clone();
-            let cancel_promise = cancel_promise.clone();
-            move |ctx, branch_2_controller| {
-                let objects = ReadableStreamObjects::from_class(objects_class.clone());
-
-                let branch_2 = OwnedBorrowMut::from_class(branch_2.get().cloned().expect("ReadableByteStream tee pull2 algorithm called without branch2 being initialised"));
-                let branch_2_controller = match branch_2_controller {
-                    ReadableStreamControllerClass::ReadableStreamByteController(ref c) => {
-                        OwnedBorrowMut::from_class(c.clone())
-                    }
-                    _ => {
-                        panic!(
-                            "ReadableByteStream tee pull2 algorithm called without branch2 having a byte controller"
-                        )
-                    }
-                };
-
-                let branch_1 = OwnedBorrowMut::from_class(branch_1.get().cloned().expect("ReadableByteStream tee pull2 algorithm called without branch1 being initialised"));
-                let branch_1_controller = match branch_1.controller {
-                    ReadableStreamControllerClass::ReadableStreamByteController(ref c) => {
-                        OwnedBorrowMut::from_class(c.clone())
-                    }
-                    _ => {
-                        panic!(
-                            "ReadableByteStream tee pull2 algorithm called without branch1 having a byte controller"
-                        )
-                    }
-                };
-                Self::readable_byte_stream_pull_2_algorithm(
-                    ctx,
-                    objects,
-                    reader.clone(),
-                    reading.clone(),
-                    read_again_for_branch_1.clone(),
-                    read_again_for_branch_2.clone(),
-                    reason_1.clone(),
-                    reason_2.clone(),
-                    ReadableStreamObjects::new_byte(branch_1, branch_1_controller),
-                    ReadableStreamObjects::new_byte(branch_2, branch_2_controller),
-                    cancel_promise.clone(),
-                )
-            }
-        });
-
-        let cancel_algorithm_1 = CancelAlgorithm::from_fn({
-            let objects_class = objects_class.clone();
-            let reader = reader.clone();
-            let reason_1 = reason_1.clone();
-            let reason_2 = reason_2.clone();
-            let cancel_promise = cancel_promise.clone();
-            move |reason: Value<'js>| {
-                let reader = ReadableStreamReaderOwned::from_class(reader.borrow().clone());
-                let objects = ReadableStreamObjects::from_class(objects_class).set_reader(reader);
-                Self::tee_cancel_algorithm_impl(
-                    reason.ctx().clone(),
-                    objects,
-                    [&reason_1, &reason_2],
-                    cancel_promise,
-                    reason,
-                    0,
-                )
-            }
-        });
-
-        let cancel_algorithm_2 = CancelAlgorithm::from_fn({
-            let objects_class = objects_class.clone();
-            let reader = reader.clone();
-            let reason_1 = reason_1.clone();
-            let reason_2 = reason_2.clone();
-            let cancel_promise = cancel_promise.clone();
-            move |reason: Value<'js>| {
-                let reader = ReadableStreamReaderOwned::from_class(reader.borrow().clone());
-                let objects = ReadableStreamObjects::from_class(objects_class).set_reader(reader);
-                Self::tee_cancel_algorithm_impl(
-                    reason.ctx().clone(),
-                    objects,
-                    [&reason_1, &reason_2],
-                    cancel_promise,
-                    reason,
-                    1,
-                )
-            }
-        });
-
-        // Let startAlgorithm be an algorithm that returns undefined.
-        let start_algorithm = StartAlgorithm::ReturnUndefined;
-
-        // Set branch1 to ! CreateReadableByteStream(startAlgorithm, pull1Algorithm, cancel1Algorithm).
-        let objects_1 = {
-            let (s, c) = Self::create_readable_byte_stream(
-                ctx.clone(),
-                start_algorithm.clone(),
-                pull_1_algorithm.clone(),
-                cancel_algorithm_1,
-            )?;
-            _ = branch_1.set(s.clone());
-            ReadableStreamClassObjects {
-                stream: s,
-                controller: c,
-                reader: UndefinedReader,
-            }
+        let state = Class::instance(
+            ctx.clone(),
+            ByteTeeState {
+                objects: objects_class.clone(),
+                reader: ByteTeeReader(Class::instance(
+                    ctx.clone(),
+                    ByteTeeReaderState {
+                        reader: reader.into(),
+                    },
+                )?),
+                reading: Rc::new(AtomicBool::new(false)),
+                read_again_for_branch_1: Rc::new(AtomicBool::new(false)),
+                read_again_for_branch_2: Rc::new(AtomicBool::new(false)),
+                reason_1: ByteTeeReason(Class::instance(
+                    ctx.clone(),
+                    ByteTeeReasonState {
+                        value: OnceCell::new(),
+                    },
+                )?),
+                reason_2: ByteTeeReason(Class::instance(
+                    ctx.clone(),
+                    ByteTeeReasonState {
+                        value: OnceCell::new(),
+                    },
+                )?),
+                branch_1: OnceCell::new(),
+                branch_2: OnceCell::new(),
+                cancel_promise: ResolveablePromise::new(&ctx)?,
+            },
+        )?;
+        let (branch_1, controller_1) = Self::create_readable_byte_stream(
+            ctx.clone(),
+            StartAlgorithm::ReturnUndefined,
+            PullAlgorithm::ByteTee1(state.clone()),
+            CancelAlgorithm::ByteTee1(state.clone()),
+        )?;
+        let (branch_2, controller_2) = Self::create_readable_byte_stream(
+            ctx.clone(),
+            StartAlgorithm::ReturnUndefined,
+            PullAlgorithm::ByteTee2(state.clone()),
+            CancelAlgorithm::ByteTee2(state.clone()),
+        )?;
+        let (reader, reason_1, reason_2, cancel_promise) = {
+            let state = state.borrow();
+            assert!(
+                state.branch_1.set(branch_1.clone()).is_ok(),
+                "byte tee branch 1 initialized once"
+            );
+            assert!(
+                state.branch_2.set(branch_2.clone()).is_ok(),
+                "byte tee branch 2 initialized once"
+            );
+            (
+                state.reader.clone(),
+                state.reason_1.clone(),
+                state.reason_2.clone(),
+                state.cancel_promise.clone(),
+            )
         };
-
-        // Set branch2 to ! CreateReadableByteStream(startAlgorithm, pull2Algorithm, cancel2Algorithm).
-        let objects_2 = {
-            let (s, c) = Self::create_readable_byte_stream(
-                ctx.clone(),
-                start_algorithm,
-                pull_2_algorithm,
-                cancel_algorithm_2,
-            )?;
-            _ = branch_2.set(s.clone());
-            ReadableStreamClassObjects {
-                stream: s,
-                controller: c,
-                reader: UndefinedReader,
-            }
-        };
-
-        // Perform forwardReaderError, given reader.
-        let this_reader = reader.borrow().clone();
+        let this_reader = reader.get();
         Self::readable_byte_stream_forward_reader_error(
             ctx,
             reader,
-            objects_1.clone(),
-            objects_2.clone(),
+            ReadableStreamClassObjects {
+                stream: branch_1.clone(),
+                controller: controller_1,
+                reader: UndefinedReader,
+            },
+            ReadableStreamClassObjects {
+                stream: branch_2.clone(),
+                controller: controller_2,
+                reader: UndefinedReader,
+            },
             reason_1,
             reason_2,
             this_reader,
             cancel_promise,
         )?;
-
-        // Return « branch1, branch2 ».
         Ok((
-            (objects_1.stream, objects_2.stream),
+            (branch_1, branch_2),
             ReadableStreamObjects::from_class(objects_class),
         ))
     }
 
-    // Let forwardReaderError be the following steps, taking a thisReader argument:
     #[allow(clippy::too_many_arguments)]
     fn readable_byte_stream_forward_reader_error(
         ctx: Ctx<'js>,
-        reader: Rc<RefCell<ReadableStreamReaderClass<'js>>>,
+        reader: ByteTeeReader<'js>,
         objects_1: ReadableStreamClassObjects<
             'js,
             ReadableByteStreamControllerOwned<'js>,
@@ -751,49 +860,35 @@ impl<'js> ReadableStream<'js> {
             ReadableByteStreamControllerOwned<'js>,
             UndefinedReader,
         >,
-        reason_1: Rc<OnceCell<Value<'js>>>,
-        reason_2: Rc<OnceCell<Value<'js>>>,
+        reason_1: ByteTeeReason<'js>,
+        reason_2: ByteTeeReason<'js>,
         this_reader: ReadableStreamReaderClass<'js>,
         cancel_promise: ResolveablePromise<'js>,
     ) -> Result<()> {
-        // Upon rejection of thisReader.[[closedPromise]] with reason r,
-        upon_promise(
-            ctx,
-            this_reader.closed_promise(),
-            move |_, result| match result {
-                Err(r) => {
-                    // If thisReader is not reader, return.
-                    if !reader.borrow().eq(&this_reader) {
-                        return Ok(());
-                    }
-
-                    let objects_1 =
-                        ReadableStreamObjects::from_class_no_reader(objects_1).refresh_reader();
-
-                    // Perform ! ReadableByteStreamControllerError(branch1.[[controller]], r).
-                    ReadableByteStreamController::readable_byte_stream_controller_error(
-                        objects_1,
-                        r.clone(),
-                    )?;
-
-                    let objects_2 =
-                        ReadableStreamObjects::from_class_no_reader(objects_2).refresh_reader();
-
-                    // Perform ! ReadableByteStreamControllerError(branch2.[[controller]], r).
-                    ReadableByteStreamController::readable_byte_stream_controller_error(
-                        objects_2,
-                        r.clone(),
-                    )?;
-
-                    // If canceled1 is false or canceled2 is false, resolve cancelPromise with undefined.
-                    if reason_1.get().is_none() || reason_2.get().is_none() {
-                        cancel_promise.resolve_undefined()?;
-                    }
-                    Ok(())
-                }
-                Ok(()) => Ok(()),
+        let closed = this_reader.closed_promise();
+        let then = objects_1
+            .stream
+            .borrow()
+            .promise_primordials
+            .promise_prototype_then
+            .clone();
+        let state = Class::instance(
+            ctx.clone(),
+            ByteTeeReaderErrorState {
+                reader,
+                objects_1,
+                objects_2,
+                reason_1,
+                reason_2,
+                this_reader,
+                cancel_promise,
             },
         )?;
+        // Capture JS values in a JS closure so QuickJS can trace the cycle.
+        let bind: Function = ctx.eval("(handler, state) => reason => handler(state, reason)")?;
+        let handler = Function::new(ctx.clone(), byte_tee_reader_error)?;
+        let rejected: Function = bind.call((handler, state))?;
+        let _: Promise = then.call((This(closed), rquickjs::Undefined, rejected))?;
         Ok(())
     }
 
@@ -802,12 +897,12 @@ impl<'js> ReadableStream<'js> {
     fn readable_byte_stream_pull_with_default_reader(
         ctx: Ctx<'js>,
         mut objects: ReadableByteStreamObjects<'js, UndefinedReader>,
-        reader: Rc<RefCell<ReadableStreamReaderClass<'js>>>,
+        reader: ByteTeeReader<'js>,
         reading: Rc<AtomicBool>,
         read_again_for_branch_1: Rc<AtomicBool>,
         read_again_for_branch_2: Rc<AtomicBool>,
-        reason_1: Rc<OnceCell<Value<'js>>>,
-        reason_2: Rc<OnceCell<Value<'js>>>,
+        reason_1: ByteTeeReason<'js>,
+        reason_2: ByteTeeReason<'js>,
         objects_1: ReadableByteStreamObjects<'js, UndefinedReader>,
         objects_2: ReadableByteStreamObjects<'js, UndefinedReader>,
         cancel_promise: ResolveablePromise<'js>,
@@ -816,7 +911,7 @@ impl<'js> ReadableStream<'js> {
         let objects_class_2 = objects_2.into_inner();
 
         // If reader implements ReadableStreamBYOBReader,
-        let current_reader = reader.borrow().clone();
+        let current_reader = reader.get();
         let current_reader = match current_reader {
             ReadableStreamReaderClass::ReadableStreamBYOBReader(r) => {
                 let byob_reader = OwnedBorrowMut::from_class(r.clone());
@@ -854,12 +949,12 @@ impl<'js> ReadableStream<'js> {
         // Let readRequest be a read request with the following items:
         #[derive(Clone)]
         struct ReadRequest<'js> {
-            reader: Rc<RefCell<ReadableStreamReaderClass<'js>>>,
+            reader: ByteTeeReader<'js>,
             reading: Rc<AtomicBool>,
             read_again_for_branch_1: Rc<AtomicBool>,
             read_again_for_branch_2: Rc<AtomicBool>,
-            reason_1: Rc<OnceCell<Value<'js>>>,
-            reason_2: Rc<OnceCell<Value<'js>>>,
+            reason_1: ByteTeeReason<'js>,
+            reason_2: ByteTeeReason<'js>,
             objects_class_1: ReadableStreamClassObjects<
                 'js,
                 ReadableByteStreamControllerOwned<'js>,
@@ -875,15 +970,9 @@ impl<'js> ReadableStream<'js> {
 
         impl<'js> Trace<'js> for ReadRequest<'js> {
             fn trace<'a>(&self, tracer: rquickjs::class::Tracer<'a, 'js>) {
-                if let Ok(r) = self.reader.try_borrow() {
-                    r.trace(tracer)
-                }
-                if let Some(r) = self.reason_1.get() {
-                    r.trace(tracer)
-                }
-                if let Some(r) = self.reason_2.get() {
-                    r.trace(tracer)
-                }
+                self.reader.trace(tracer);
+                self.reason_1.trace(tracer);
+                self.reason_2.trace(tracer);
                 self.objects_class_1.trace(tracer);
                 self.objects_class_2.trace(tracer);
                 self.cancel_promise.trace(tracer);
@@ -1126,12 +1215,12 @@ impl<'js> ReadableStream<'js> {
     fn readable_byte_stream_pull_with_byob_reader(
         ctx: Ctx<'js>,
         mut objects: ReadableByteStreamObjects<'js, UndefinedReader>,
-        reader: Rc<RefCell<ReadableStreamReaderClass<'js>>>,
+        reader: ByteTeeReader<'js>,
         reading: Rc<AtomicBool>,
         read_again_for_branch_1: Rc<AtomicBool>,
         read_again_for_branch_2: Rc<AtomicBool>,
-        reason_1: Rc<OnceCell<Value<'js>>>,
-        reason_2: Rc<OnceCell<Value<'js>>>,
+        reason_1: ByteTeeReason<'js>,
+        reason_2: ByteTeeReason<'js>,
         objects_1: ReadableByteStreamObjects<'js, UndefinedReader>,
         objects_2: ReadableByteStreamObjects<'js, UndefinedReader>,
         cancel_promise: ResolveablePromise<'js>,
@@ -1142,7 +1231,7 @@ impl<'js> ReadableStream<'js> {
         let objects_2 = objects_2.into_inner();
 
         // If reader implements ReadableStreamDefaultReader,
-        let current_reader = reader.borrow().clone();
+        let current_reader = reader.get();
         let current_reader = match current_reader {
             ReadableStreamReaderClass::ReadableStreamDefaultReader(r) => {
                 let default_reader = OwnedBorrowMut::from_class(r.clone());
@@ -1190,12 +1279,12 @@ impl<'js> ReadableStream<'js> {
         // Let readIntoRequest be a read-into request with the following items:
         #[derive(Clone)]
         struct ReadIntoRequest<'js> {
-            reader: Rc<RefCell<ReadableStreamReaderClass<'js>>>,
+            reader: ByteTeeReader<'js>,
             reading: Rc<AtomicBool>,
             read_again_for_branch_1: Rc<AtomicBool>,
             read_again_for_branch_2: Rc<AtomicBool>,
-            reason_1: Rc<OnceCell<Value<'js>>>,
-            reason_2: Rc<OnceCell<Value<'js>>>,
+            reason_1: ByteTeeReason<'js>,
+            reason_2: ByteTeeReason<'js>,
             objects_1: ReadableStreamClassObjects<
                 'js,
                 ReadableByteStreamControllerOwned<'js>,
@@ -1222,15 +1311,9 @@ impl<'js> ReadableStream<'js> {
 
         impl<'js> Trace<'js> for ReadIntoRequest<'js> {
             fn trace<'a>(&self, tracer: rquickjs::class::Tracer<'a, 'js>) {
-                if let Ok(r) = self.reader.try_borrow() {
-                    r.trace(tracer)
-                }
-                if let Some(r) = self.reason_1.get() {
-                    r.trace(tracer)
-                }
-                if let Some(r) = self.reason_2.get() {
-                    r.trace(tracer)
-                }
+                self.reader.trace(tracer);
+                self.reason_1.trace(tracer);
+                self.reason_2.trace(tracer);
                 self.objects_1.trace(tracer);
                 self.objects_2.trace(tracer);
                 self.byob_objects.trace(tracer);
@@ -1528,12 +1611,12 @@ impl<'js> ReadableStream<'js> {
     fn readable_byte_stream_pull_1_algorithm(
         ctx: Ctx<'js>,
         mut objects: ReadableByteStreamObjects<'js, UndefinedReader>,
-        reader: Rc<RefCell<ReadableStreamReaderClass<'js>>>,
+        reader: ByteTeeReader<'js>,
         reading: Rc<AtomicBool>,
         read_again_for_branch_1: Rc<AtomicBool>,
         read_again_for_branch_2: Rc<AtomicBool>,
-        reason_1: Rc<OnceCell<Value<'js>>>,
-        reason_2: Rc<OnceCell<Value<'js>>>,
+        reason_1: ByteTeeReason<'js>,
+        reason_2: ByteTeeReason<'js>,
         mut objects_1: ReadableByteStreamObjects<'js, UndefinedReader>,
         objects_2: ReadableByteStreamObjects<'js, UndefinedReader>,
         cancel_promise: ResolveablePromise<'js>,
@@ -1610,12 +1693,12 @@ impl<'js> ReadableStream<'js> {
     fn readable_byte_stream_pull_2_algorithm(
         ctx: Ctx<'js>,
         mut objects: ReadableByteStreamObjects<'js, UndefinedReader>,
-        reader: Rc<RefCell<ReadableStreamReaderClass<'js>>>,
+        reader: ByteTeeReader<'js>,
         reading: Rc<AtomicBool>,
         read_again_for_branch_1: Rc<AtomicBool>,
         read_again_for_branch_2: Rc<AtomicBool>,
-        reason_1: Rc<OnceCell<Value<'js>>>,
-        reason_2: Rc<OnceCell<Value<'js>>>,
+        reason_1: ByteTeeReason<'js>,
+        reason_2: ByteTeeReason<'js>,
         objects_1: ReadableByteStreamObjects<'js, UndefinedReader>,
         mut objects_2: ReadableByteStreamObjects<'js, UndefinedReader>,
         cancel_promise: ResolveablePromise<'js>,

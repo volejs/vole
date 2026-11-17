@@ -15,7 +15,9 @@ test("TransformStream writable abort errors readable side", async () => {
   const writer = t.writable.getWriter();
   const reader = t.readable.getReader();
   silence(writer, reader);
+  const pendingRead = reader.read();
   await writer.write("a");
+  await pendingRead;
   await writer.abort("bye");
   try {
     await reader.read();
@@ -52,6 +54,8 @@ test("TransformStream transform throw errors both sides", async () => {
   const writer = t.writable.getWriter();
   const reader = t.readable.getReader();
   silence(writer, reader);
+  const pendingRead = reader.read();
+  pendingRead.catch(() => {});
   try {
     await writer.write("a");
     throw new Error("expected write rejection");
@@ -59,7 +63,7 @@ test("TransformStream transform throw errors both sides", async () => {
     if (e.message !== "boom") throw e;
   }
   try {
-    await reader.read();
+    await pendingRead;
     throw new Error("expected read rejection");
   } catch (e) {
     if (e.message !== "boom") throw e;
@@ -75,6 +79,8 @@ test("TransformStream transform rejection errors both sides", async () => {
   const writer = t.writable.getWriter();
   const reader = t.readable.getReader();
   silence(writer, reader);
+  const pendingRead = reader.read();
+  pendingRead.catch(() => {});
   try {
     await writer.write("a");
     throw new Error("expected write rejection");
@@ -82,7 +88,7 @@ test("TransformStream transform rejection errors both sides", async () => {
     if (e.message !== "boom") throw e;
   }
   try {
-    await reader.read();
+    await pendingRead;
     throw new Error("expected read rejection");
   } catch (e) {
     if (e.message !== "boom") throw e;
@@ -101,7 +107,9 @@ test("TransformStream flush error rejects close and readable", async () => {
   const writer = t.writable.getWriter();
   const reader = t.readable.getReader();
   silence(writer, reader);
+  const pendingRead = reader.read();
   await writer.write("a");
+  await pendingRead;
   try {
     await writer.close();
     throw new Error("expected close rejection");

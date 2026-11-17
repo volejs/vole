@@ -50,8 +50,7 @@ fn abort_controller_abort<'js>(
     this: This<Class<'js, AbortController<'js>>>,
     reason: Opt<Value<'js>>,
 ) -> Result<()> {
-    let ctrl = this.try_borrow_mut()?;
-    let signal_obj = Object::from_value(ctrl.signal.clone())?;
+    let signal_obj = Object::from_value(this.try_borrow()?.signal.clone())?;
     if let Some(signal) = Class::<crate::abort_signal::AbortSignal>::from_object(&signal_obj) {
         let mut sig = signal.try_borrow_mut()?;
         if sig.aborted {
