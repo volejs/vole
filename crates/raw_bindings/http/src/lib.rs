@@ -14,7 +14,7 @@ use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 static SERVERS: OnceLock<Mutex<HashMap<u64, ServerHandle>>> = OnceLock::new();
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -22,6 +22,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone)]
 struct ServerHandle {
     shutdown: mpsc::Sender<()>,
+    stopped: watch::Receiver<bool>,
 }
 
 fn servers() -> &'static Mutex<HashMap<u64, ServerHandle>> {
@@ -52,7 +53,7 @@ fn http_serve<'js>(
     ctx: Ctx<'js>,
     hostname: String,
     port: u16,
-    handler_id: String,
+    dispatcher: Function<'js>,
 ) -> Result<Promise<'js>> {
     let (promise, resolve, reject) = ctx.promise()?;
     let ctx_clone = ctx.clone();
@@ -67,6 +68,7 @@ fn http_serve<'js>(
     ctx.spawn(async move {
         let (req_tx, mut req_rx) = mpsc::channel::<HttpRequest>(32);
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+        let (stopped_tx, stopped_rx) = watch::channel(false);
 
         let server_id = next_id();
         // Start the axum server in a dedicated tokio task.
@@ -90,6 +92,7 @@ fn http_serve<'js>(
             server_id,
             ServerHandle {
                 shutdown: shutdown_tx,
+                stopped: stopped_rx,
             },
         );
         let axum_handle = tokio::spawn(run_axum_server(listener, req_tx));
@@ -107,7 +110,7 @@ fn http_serve<'js>(
                     let response_tx = req.response_tx;
                     let resp = handle_request(
                         ctx_clone.clone(),
-                        handler_id.clone(),
+                        &dispatcher,
                         req.method,
                         req.uri,
                         req.headers,
@@ -123,7 +126,11 @@ fn http_serve<'js>(
         }
 
         axum_handle.abort();
+        let _ = axum_handle.await;
+        drop(req_rx);
+        drop(dispatcher);
         servers().lock().unwrap().remove(&server_id);
+        let _ = stopped_tx.send(true);
     });
 
     Ok(promise)
@@ -134,8 +141,11 @@ fn http_server_shutdown<'js>(ctx: Ctx<'js>, id: u64) -> Result<Promise<'js>> {
 
     let handle = servers().lock().unwrap().get(&id).cloned();
     ctx.spawn(async move {
-        if let Some(handle) = handle {
-            let _ = handle.shutdown.send(()).await;
+        if let Some(mut handle) = handle {
+            // A full channel already contains a shutdown request. All callers
+            // wait for the same completion signal instead of queueing work.
+            let _ = handle.shutdown.try_send(());
+            let _ = handle.stopped.wait_for(|stopped| *stopped).await;
         }
         let _ = resolve.call::<_, ()>(((),));
     });
@@ -211,20 +221,13 @@ fn forward_axum_request(
 
 async fn handle_request<'js>(
     ctx: Ctx<'js>,
-    handler_id: String,
+    dispatcher: &Function<'js>,
     method: String,
     uri: String,
     headers: Vec<Vec<String>>,
     body: Vec<u8>,
 ) -> HttpResponse {
     let result = (async || -> Result<HttpResponse> {
-        let globals = ctx.globals();
-        // The JS shim registers the dispatcher under a private global name so that
-        // the Rust backend can invoke it without exposing user handlers on globalThis.
-        let dispatcher: Function = globals
-            .get("__vole_http_dispatcher")
-            .map_err(|_| rquickjs::Error::Exception)?;
-
         let headers_arr = Array::new(ctx.clone())?;
         for (i, pair) in headers.iter().enumerate() {
             let arr = Array::new(ctx.clone())?;
@@ -236,13 +239,8 @@ async fn handle_request<'js>(
 
         let body_ta = TypedArray::new_copy(ctx.clone(), &body)?;
 
-        let result: Value = dispatcher.call((
-            handler_id.as_str(),
-            method.as_str(),
-            uri.as_str(),
-            headers_arr,
-            body_ta,
-        ))?;
+        let result: Value =
+            dispatcher.call((method.as_str(), uri.as_str(), headers_arr, body_ta))?;
 
         let result = if result.is_promise() {
             let promise: Promise = result.into_promise().ok_or(rquickjs::Error::Exception)?;
@@ -273,6 +271,11 @@ async fn handle_request<'js>(
     match result {
         Ok(resp) => resp,
         Err(e) => {
+            if matches!(e, rquickjs::Error::Exception) {
+                // The error is handled as an HTTP 500, not left pending on the
+                // shared JS context where it could affect the next request.
+                let _ = ctx.catch();
+            }
             eprintln!("http handler error: {:?}", e);
             HttpResponse {
                 status: 500,
@@ -303,10 +306,3 @@ impl ModuleDef for HttpRawModule {
     }
 }
 
-/// Legacy global init is now a no-op for the HTTP server backend.
-/// Server lifecycle helpers are provided through `vole:raw:http`; the request dispatcher
-/// remains a private JS global (`__vole_http_dispatcher`) because the Rust backend
-/// needs a stable callback entry point across async request handling.
-pub fn init(_ctx: &Ctx) -> Result<()> {
-    Ok(())
-}

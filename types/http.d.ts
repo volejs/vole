@@ -31,9 +31,13 @@ declare module "vole:http" {
     readonly port: number;
     /** Configured bind hostname. */
     readonly hostname: string;
-    /** Start listening. Resolves once the backend server has started. */
+    /** Start listening. Repeated/concurrent calls share the same startup. */
     listen(): Promise<void>;
-    /** Stop accepting requests and release the backend server. */
+    /**
+     * Wait for the current handler, stop the backend and release its callback.
+     * Await shutdown outside request handlers to avoid waiting on that handler.
+     * Repeated/concurrent calls are safe, including during startup.
+     */
     shutdown(): Promise<void>;
   }
 

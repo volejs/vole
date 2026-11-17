@@ -11,29 +11,8 @@ export async function fetch(input, init) {
   return globalThis.fetch(input, init);
 }
 
-// Private handler registry used by the Rust HTTP server backend.
-// Kept as module-local state; only the dispatcher below is exposed to Rust
-// through a single private global symbol.
-const handlers = {};
-let nextHandlerId = 1;
-
-function registerHandler(handler) {
-  const id = String(nextHandlerId++);
-  handlers[id] = handler;
-  return id;
-}
-
-function unregisterHandler(id) {
-  delete handlers[id];
-}
-
-// Dispatcher invoked by the Rust backend for each incoming request.
-globalThis.__vole_http_dispatcher = async function (handlerId, method, url, headersArray, bodyBuf) {
-  const handler = handlers[handlerId];
-  if (typeof handler !== "function") {
-    throw new Error(`HTTP handler ${handlerId} not found`);
-  }
-
+// Convert the native transport protocol without exposing a global entry point.
+async function dispatchRequest(handler, method, url, headersArray, bodyBuf) {
   const headers = new Headers();
   if (Array.isArray(headersArray)) {
     for (const pair of headersArray) {
@@ -72,7 +51,12 @@ globalThis.__vole_http_dispatcher = async function (handlerId, method, url, head
     headers: respHeaders,
     body: respBodyBuf,
   };
-};
+}
+
+function createDispatcher(handler) {
+  // Capture only the handler, not the Server instance or a global registry.
+  return (...args) => dispatchRequest(handler, ...args);
+}
 
 export class Server {
   constructor(handler, options) {
@@ -83,25 +67,45 @@ export class Server {
     this.port = options?.port ?? 8080;
     this.hostname = options?.hostname ?? "0.0.0.0";
     this._id = null;
-    this._handlerId = null;
+    this._listening = null;
+    this._closing = null;
   }
 
   async listen() {
-    this._handlerId = registerHandler(this.handler);
-    const info = await __std_http_serve(this.hostname, this.port, this._handlerId);
-    this._id = info._id;
-    this.port = info.port;
+    if (this._closing !== null) await this._closing;
+    if (this._id !== null) return;
+    if (this._listening !== null) return this._listening;
+
+    const listening = __std_http_serve(this.hostname, this.port, createDispatcher(this.handler))
+      .then(info => {
+        this._id = info._id;
+        this.port = info.port;
+      });
+    this._listening = listening;
+    try {
+      await listening;
+    } finally {
+      this._listening = null;
+    }
   }
 
-  async shutdown() {
-    if (this._id !== null) {
-      await __std_http_server_shutdown(this._id);
-      this._id = null;
-    }
-    if (this._handlerId !== null) {
-      unregisterHandler(this._handlerId);
-      this._handlerId = null;
-    }
+  shutdown() {
+    if (this._closing !== null) return this._closing;
+    const closing = (async () => {
+      if (this._listening !== null) {
+        try {
+          await this._listening;
+        } catch {
+          return; // A failed start owns no native server resources.
+        }
+      }
+      if (this._id !== null) {
+        await __std_http_server_shutdown(this._id);
+        this._id = null;
+      }
+    })();
+    this._closing = closing.finally(() => { this._closing = null; });
+    return this._closing;
   }
 }
 
