@@ -3,6 +3,8 @@ streams/readable-byte-streams/construct-byob-request.any.js
 streams/readable-byte-streams/bad-buffers-and-views.any.js
 streams/readable-byte-streams/respond-after-enqueue.any.js
 streams/readable-byte-streams/tee.any.js
+streams/readable-byte-streams/enqueue-with-detached-buffer.any.js
+streams/readable-byte-streams/read-min.any.js
 streams/readable-streams/tee.any.js
 streams/piping/throwing-options.any.js
 streams/piping/pipe-through.any.js
@@ -44,7 +46,3 @@ streams/transform-streams/cancel.any.js
 streams/transform-streams/terminate.any.js
 streams/transform-streams/strategies.any.js
 streams/transform-streams/reentrant-strategies.any.js
-
-# Infrastructure prerequisite: structuredClone transfer-list support.
-# streams/readable-byte-streams/enqueue-with-detached-buffer.any.js
-# streams/readable-byte-streams/read-min.any.js

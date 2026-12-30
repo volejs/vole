@@ -37,8 +37,8 @@ vole test tests/wpt/suites/streams_test.js
 
 ## Excluded tests
 
-The Streams suite includes complete upstream files covering BYOB construction
-and buffer validation, default/byte tee cancellation and cloning, and all
+The Streams suite includes complete upstream files covering BYOB construction,
+buffer validation, detached buffers, minimum reads, default/byte tee cancellation and cloning, and all
 current `.any.js` files under `streams/piping/`: pipe options, pipeThrough,
 backpressure, forward/backward error and close propagation, abort behavior,
 multiple propagation, asynchronous write ordering and then-interception.
@@ -53,12 +53,7 @@ Pending controller callbacks (including Transform start, transform, flush,
 cancel and backpressured writes) and reader-release behavior have native Rust
 GC regressions as well.
 
-Two evaluated byte-stream files remain outside this suite because they require
-`structuredClone(value, { transfer: [...] })`, which the runtime explicitly does
-not support yet: `enqueue-with-detached-buffer.any.js` and `read-min.any.js`.
-They are listed as blocked in `streams.txt`, not marked as expected failures or
-partially loaded to discard failing cases. Other Streams files are not yet
-included in this suite. Complete upstream files must pass assertions and
+Other Streams files are not yet included in this suite. Complete upstream files must pass assertions and
 runtime teardown before being added to the stable suite.
 
 Do not add browser-only tests to stable suites. This includes tests that need

@@ -70,8 +70,8 @@
 当前选定的 Streams WPT 覆盖 BYOB buffer 校验、tee、完整 piping 文件组、
 Readable/Writable 生命周期，以及 Transform 的启动错误、背压、取消重入、
 flush、terminate 和队列策略；pending 回调另有原生 GC 回归。
-不代表全部 Streams 标准测试通过。包含 `structuredClone` transfer-list 的
-`read-min` 和 detached-buffer 用例仍受该基础设施缺口阻塞。
+另覆盖依赖 `structuredClone` transfer-list 的 `read-min` 和 detached-buffer 用例；
+不代表全部 Streams 标准测试通过。
 
 | API                                | 状态 | 计划 | 说明                                             |
 | ---------------------------------- | :--: | :--: | ------------------------------------------------ |
@@ -157,7 +157,7 @@ flush、terminate 和队列策略；pending 回调另有原生 GC 回归。
 | ----------------- | :--: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `console`         |  ✅  | log/info/warn/error/debug/time/timeEnd/timeLog/assert/table/count/countReset/dir/group/groupEnd/groupCollapsed/trace/clear/memory/profile/profileEnd/timeStamp/dirxml             |
 | `performance`     |  ✅  | now/timeOrigin/mark/measure/clearMarks/clearMeasures/getEntries/getEntriesByType/getEntriesByName/toJSON；`Performance` 构造函数已暴露，`performance instanceof Performance` 为真 |
-| `structuredClone` |  ✅  | serde_json 往返，无 transfer list                                                                                                                                                 |
+| `structuredClone` |  ⚠️  | 支持基础对象图及 ArrayBuffer transfer；暂不保留可调整缓冲区视图的长度跟踪语义，其他可转移类型及完整标准兼容性尚未覆盖                                                            |
 | `atob` / `btoa`   |  ✅  | —                                                                                                                                                                                 |
 | `DOMException`    |  ✅  | 含标准 code 映射                                                                                                                                                                  |
 | `reportError`     |  ✅  | —                                                                                                                                                                                 |
