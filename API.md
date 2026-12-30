@@ -624,13 +624,31 @@ export class UnixSocket {
 - `f32` / `f64` 接受 `number`；`bool` 接受 `boolean`。`string` / `cstring`
   接受不含 NUL 的字符串，返回字符串或 `null`。
 - `pointer` 参数接受 `null` / `undefined`、非负安全整数或 `bigint` 地址，
-  以及 `ArrayBuffer` 或 TypedArray；返回地址使用 `bigint`，空指针返回 `null`。
+  以及 `alloc()` 返回的 `Pointer`、`unsafeView()` 返回的 `UnsafePointer`、
+  `ArrayBuffer` 或 TypedArray；返回地址使用
+  `bigint`，空指针返回 `null`。
   暂不接受不可变 `ArrayBuffer`、`SharedArrayBuffer`、它们的视图或 `DataView`。
 - 传入的字符串和缓冲区地址只在同步调用期间有效；原生代码对缓冲区的写入
   可被 JavaScript 观察到。原生函数不得保留这些地址供调用结束后使用，也不得
   在调用中重入 JavaScript 来分离或调整缓冲区。裸地址和函数签名的有效性由调用者负责。
 - 参数数量必须与 `parameters` 一致，`void` 仅可用作返回类型；类型不匹配抛出
   `TypeError`。FFI 测试会根据平台使用 C 编译器从 `tests/fixtures/ffi_test.c` 构建动态库。
+- `alloc(size)` 分配以零初始化的受管理内存，基地址按 16 字节对齐；数值读写
+  使用主机字节序并支持非对齐偏移。越界抛出 `RangeError`，释放后的访问抛出
+  `TypeError`；`free()` 可重复调用，未显式释放的内存在对象回收时释放。
+  size 和偏移接受非负安全整数 `number` 或不超过平台范围及安全整数上限的 `bigint`。
+  正在被原生调用使用的 `Pointer` 暂不能读写或释放；尝试访问会抛出 `TypeError`。
+  目前不支持切片或超过 16 字节的对齐要求。
+- `Pointer` 传入原生调用时，vole 会在调用期间保持分配有效。若原生代码保存地址，
+  调用者必须保持 `Pointer` 存活并确保原生代码停止使用后才释放；C 代码的越界访问、
+  释放该地址或并发访问不受 vole 的边界检查保护。
+- `unsafeView(address, size)` 对非零 `bigint` 地址创建非拥有的 `UnsafePointer`。
+  `size` 仅限定视图允许的偏移，并不能证明原生地址有效、可读写或仍然存活。
+  调用者必须保证整个区域属于同一有效分配，在访问时已初始化、可读写且没有
+  并发访问，并在需要时保持所属动态库加载；无效地址或生命周期错误可能导致进程
+  崩溃或未定义行为。`close()` 只关闭视图，不释放外部内存；应在原生内存释放前
+  关闭所有相关视图。读写使用主机字节序，支持非对齐偏移；传给 C 的地址仍需满足
+  相应 C 类型的对齐要求。内存映射设备和 volatile 内存不支持。
 
 ```typescript
 export interface FunctionDef {
@@ -659,6 +677,46 @@ export type FfiType =
   | "string"
   | "cstring";
 
+export interface MemoryView {
+  readonly byteLength: number;
+  readU8(offset: number | bigint): number;
+  readI8(offset: number | bigint): number;
+  readU16(offset: number | bigint): number;
+  readI16(offset: number | bigint): number;
+  readU32(offset: number | bigint): number;
+  readI32(offset: number | bigint): number;
+  readU64(offset: number | bigint): bigint;
+  readI64(offset: number | bigint): bigint;
+  readF32(offset: number | bigint): number;
+  readF64(offset: number | bigint): number;
+  writeU8(offset: number | bigint, value: number | bigint): void;
+  writeI8(offset: number | bigint, value: number | bigint): void;
+  writeU16(offset: number | bigint, value: number | bigint): void;
+  writeI16(offset: number | bigint, value: number | bigint): void;
+  writeU32(offset: number | bigint, value: number | bigint): void;
+  writeI32(offset: number | bigint, value: number | bigint): void;
+  writeU64(offset: number | bigint, value: number | bigint): void;
+  writeI64(offset: number | bigint, value: number | bigint): void;
+  writeF32(offset: number | bigint, value: number): void;
+  writeF64(offset: number | bigint, value: number): void;
+  /** 返回内存内容的副本 */
+  readBytes(offset: number | bigint, length: number | bigint): Uint8Array;
+  /** 复制 ArrayBuffer 或 Uint8Array 的内容 */
+  writeBytes(offset: number | bigint, source: ArrayBuffer | Uint8Array): void;
+}
+
+/** vole 拥有的内存 */
+export interface Pointer extends MemoryView { free(): void; }
+
+/** 外部地址的非拥有视图；close 不释放原生内存 */
+export interface UnsafePointer extends MemoryView { close(): void; }
+
+/** 分配受管理的原生内存 */
+export function alloc(size: number | bigint): Pointer;
+
+/** 不安全：调用者负责地址、范围、生命周期和并发访问 */
+export function unsafeView(address: bigint, size: number | bigint): UnsafePointer;
+
 /** 加载动态链接库，返回句柄 */
 export function open(path: string): bigint;
 
@@ -679,7 +737,7 @@ export function define(
 示例：
 
 ```js
-import { open, close, call, define } from "vole:ffi";
+import { alloc, open, close, call, define } from "vole:ffi";
 
 const lib = open("./libexample.dylib");
 
@@ -688,6 +746,14 @@ const add = define(lib, "add", {
   result: "i32",
 });
 console.log(add(1, 2)); // 3
+
+const memory = alloc(4);
+try {
+  memory.writeU32(0, 42);
+  console.log(memory.readU32(0)); // 42
+} finally {
+  memory.free();
+}
 
 const len = call(lib, "strlen", ["hello"], {
   parameters: ["string"],

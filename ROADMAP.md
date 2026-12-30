@@ -226,7 +226,7 @@ flush、terminate 和队列策略；pending 回调另有原生 GC 回归。
 | `vole:tcp`           |  ✅  |  —   | `connect()` / `listen()` / `Server` — 用 tokio::net::TcpStream/TcpListener |
 | `vole:udp`           |  ✅  |  —   | `createSocket()` — 用 tokio::net::UdpSocket                                |
 | `vole:socket` (Unix) |  ✅  |  —   | Unix domain socket — 用 tokio::net::UnixStream（Unix only）                |
-| `vole:ffi`           |  ✅  |  —   | 动态库加载及基本 C ABI 调用；宽整数 / 指针使用 `bigint`，缓冲区指针仅在调用期间有效 |
+| `vole:ffi`           |  ✅  |  —   | 动态库及基本 C ABI 调用；支持受管理 `Pointer` 和非拥有 `UnsafePointer` 内存读写 |
 
 ### 2.3 已注册但未绑定底层函数的模块
 
@@ -290,7 +290,7 @@ flush、terminate 和队列策略；pending 回调另有原生 GC 回归。
 ```
 P1 (当前冲刺)
   ├─ 继续扩展外部测试集（Node/Deno/Bun 通用用例）
-  └─ vole:ffi 高级能力（Pointer 内存读写 / struct 布局 / 回调）
+  └─ vole:ffi 高级能力（struct 布局 / 回调；受管理及非安全外部地址内存读写已实现）
 
 P2 (下一冲刺)
   ├─ 包系统增强（独立全局缓存、私有 registry）

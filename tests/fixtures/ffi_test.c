@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(_WIN32)
@@ -41,6 +42,9 @@ FFI_EXPORT uint8_t invert_bool(uint8_t value) { return !value; }
 FFI_EXPORT const char *echo_string(const char *value) { return value; }
 FFI_EXPORT void *echo_pointer(void *value) { return value; }
 FFI_EXPORT uint8_t is_null_pointer(void *value) { return value == NULL; }
+FFI_EXPORT uint8_t is_aligned_16(void *value) { return ((uintptr_t)value % 16) == 0; }
+FFI_EXPORT void *allocate_test_memory(uint32_t size) { return calloc(size ? size : 1, 1); }
+FFI_EXPORT void release_test_memory(void *value) { free(value); }
 FFI_EXPORT void increment_bytes(uint8_t *data, uint32_t length) {
   for (uint32_t i = 0; i < length; ++i) ++data[i];
 }

@@ -1,10 +1,12 @@
 use libffi::middle::{Arg, Cif, CodePtr, Type as FfiType};
 use libloading::Library;
 use rquickjs::{
-    ArrayBuffer, BigInt, Coerced, Ctx, Exception, FromJs, Function, Result, Value,
+    ArrayBuffer, BigInt, Class, Coerced, Ctx, Exception, FromJs, Function, Result, Value,
     module::{Declarations, Exports, ModuleDef},
     qjs,
 };
+
+mod memory;
 use std::{
     collections::HashMap,
     ffi::{CStr, CString, c_char, c_void},
@@ -114,6 +116,10 @@ enum Argument<'js> {
     Usize(usize),
     Isize(isize),
     Pointer(*mut c_void),
+    MemoryView {
+        ptr: *mut c_void,
+        owner: memory::AllocationOwner,
+    },
     String {
         ptr: *const c_char,
         _value: CString,
@@ -141,6 +147,7 @@ impl Argument<'_> {
             Self::Usize(v) => Arg::new(v),
             Self::Isize(v) => Arg::new(v),
             Self::Pointer(v) => Arg::new(v),
+            Self::MemoryView { ptr, .. } => Arg::new(ptr),
             Self::String { ptr, .. } => Arg::new(ptr),
             Self::Buffer { ptr, .. } => Arg::new(ptr),
         }
@@ -230,6 +237,18 @@ fn argument<'js>(ctx: &Ctx<'js>, value: Value<'js>, ty: NativeType) -> Result<Ar
         NativeType::Pointer => {
             if value.is_null() || value.is_undefined() {
                 Argument::Pointer(ptr::null_mut())
+            } else if let Ok(pointer) = Class::<memory::Pointer>::from_value(&value) {
+                let owner = pointer.try_borrow()?.owner.clone();
+                Argument::MemoryView {
+                    ptr: ptr::null_mut(),
+                    owner,
+                }
+            } else if let Ok(pointer) = Class::<memory::UnsafePointer>::from_value(&value) {
+                let owner = pointer.try_borrow()?.owner.clone();
+                Argument::MemoryView {
+                    ptr: ptr::null_mut(),
+                    owner,
+                }
             } else if unsafe {
                 qjs::JS_IsArrayBuffer(value.as_raw())
                     || qjs::JS_GetTypedArrayType(value.as_raw()) >= 0
@@ -429,8 +448,35 @@ fn ffi_call<'js>(
         })?
     };
     let cif = Cif::new(types.iter().map(|ty| ty.ffi_type()), ret_type.ffi_type());
+    // Lock each distinct view once so close/free/read/write on that view do not
+    // race the native call. Independently created foreign aliases are not
+    // synchronized; unsafeView's caller is responsible for those. try_lock
+    // avoids a deadlock if unsupported reentrant callbacks access a busy view.
+    let mut owners: Vec<memory::AllocationOwner> = Vec::new();
+    for value in &values {
+        if let Argument::MemoryView { owner, .. } = value {
+            if !owners.iter().any(|existing| Arc::ptr_eq(existing, owner)) {
+                owners.push(owner.clone());
+            }
+        }
+    }
+    let mut locks = owners
+        .iter()
+        .map(|owner| memory::try_lock(&ctx, owner))
+        .collect::<Result<Vec<_>>>()?;
     for value in &mut values {
-        resolve_buffer(&ctx, value)?;
+        if let Argument::MemoryView { ptr, owner } = value {
+            let index = owners
+                .iter()
+                .position(|existing| Arc::ptr_eq(existing, owner))
+                .expect("managed owner was collected");
+            let allocation = locks[index]
+                .as_mut()
+                .ok_or_else(|| Exception::throw_type(&ctx, "Pointer is closed or freed"))?;
+            *ptr = allocation.as_mut_ptr().cast();
+        } else {
+            resolve_buffer(&ctx, value)?;
+        }
     }
     let ffi_args: Vec<Arg> = values.iter().map(Argument::as_ffi_arg).collect();
     let mut output = ReturnSlot([0; 16]);
@@ -460,17 +506,25 @@ impl ModuleDef for FfiRawModule {
         decl.declare("__ffi_open")?;
         decl.declare("__ffi_close")?;
         decl.declare("__ffi_call")?;
+        decl.declare("__ffi_alloc")?;
+        decl.declare("__ffi_unsafe_view")?;
         Ok(())
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+        memory::init(ctx)?;
         exports.export("__ffi_open", Function::new(ctx.clone(), ffi_open))?;
         exports.export("__ffi_close", Function::new(ctx.clone(), ffi_close))?;
         exports.export("__ffi_call", Function::new(ctx.clone(), ffi_call))?;
+        exports.export("__ffi_alloc", Function::new(ctx.clone(), memory::alloc))?;
+        exports.export(
+            "__ffi_unsafe_view",
+            Function::new(ctx.clone(), memory::unsafe_view),
+        )?;
         Ok(())
     }
 }
 
-pub fn init(_ctx: &Ctx) -> Result<()> {
-    Ok(())
+pub fn init(ctx: &Ctx) -> Result<()> {
+    memory::init(ctx)
 }

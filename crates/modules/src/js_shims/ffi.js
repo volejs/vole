@@ -1,6 +1,14 @@
-import { __ffi_open, __ffi_close, __ffi_call } from "vole:raw:ffi";
+import { __ffi_open, __ffi_close, __ffi_call, __ffi_alloc, __ffi_unsafe_view } from "vole:raw:ffi";
 
 const handles = new Map();
+
+export function alloc(size) {
+  return __ffi_alloc(size);
+}
+
+export function unsafeView(address, size) {
+  return __ffi_unsafe_view(address, size);
+}
 
 export function open(path) {
   const handle = __ffi_open(path);
@@ -31,4 +39,4 @@ export function define(handle, symbol, options) {
   };
 }
 
-export default { open, close, call, define };
+export default { alloc, unsafeView, open, close, call, define };

@@ -4,6 +4,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-rquickjs = { workspace = true, features = ["futures", "loader"] }
+rquickjs = { workspace = true, features = ["futures", "loader", "macro"] }
 libffi = { workspace = true, features = ["system"] }
 libloading = { workspace = true }
