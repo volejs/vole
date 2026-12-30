@@ -226,7 +226,7 @@ flush、terminate 和队列策略；pending 回调另有原生 GC 回归。
 | `vole:tcp`           |  ✅  |  —   | `connect()` / `listen()` / `Server` — 用 tokio::net::TcpStream/TcpListener |
 | `vole:udp`           |  ✅  |  —   | `createSocket()` — 用 tokio::net::UdpSocket                                |
 | `vole:socket` (Unix) |  ✅  |  —   | Unix domain socket — 用 tokio::net::UnixStream（Unix only）                |
-| `vole:ffi`           |  ✅  |  —   | 动态库加载、C ABI 调用，支持整数/浮点/指针/字符串类型                      |
+| `vole:ffi`           |  ✅  |  —   | 动态库加载及基本 C ABI 调用；宽整数 / 指针使用 `bigint`，缓冲区指针仅在调用期间有效 |
 
 ### 2.3 已注册但未绑定底层函数的模块
 

@@ -618,6 +618,20 @@ export class UnixSocket {
 
 外部函数接口（FFI），基于 `libffi` + `libloading` 调用动态链接库。
 
+- `i8`–`i32`、`u8`–`u32` 接受整数 `number` 或 `bigint`，返回 `number`；
+  `i64`、`u64`、`isize`、`usize` 接受 `bigint` 或安全整数 `number`，返回 `bigint`。
+  整数必须处于声明类型的范围内；超范围或非安全整数抛出 `RangeError`。
+- `f32` / `f64` 接受 `number`；`bool` 接受 `boolean`。`string` / `cstring`
+  接受不含 NUL 的字符串，返回字符串或 `null`。
+- `pointer` 参数接受 `null` / `undefined`、非负安全整数或 `bigint` 地址，
+  以及 `ArrayBuffer` 或 TypedArray；返回地址使用 `bigint`，空指针返回 `null`。
+  暂不接受不可变 `ArrayBuffer`、`SharedArrayBuffer`、它们的视图或 `DataView`。
+- 传入的字符串和缓冲区地址只在同步调用期间有效；原生代码对缓冲区的写入
+  可被 JavaScript 观察到。原生函数不得保留这些地址供调用结束后使用，也不得
+  在调用中重入 JavaScript 来分离或调整缓冲区。裸地址和函数签名的有效性由调用者负责。
+- 参数数量必须与 `parameters` 一致，`void` 仅可用作返回类型；类型不匹配抛出
+  `TypeError`。FFI 测试会根据平台使用 C 编译器从 `tests/fixtures/ffi_test.c` 构建动态库。
+
 ```typescript
 export interface FunctionDef {
   /** 参数类型 */

@@ -1,17 +1,21 @@
 use libffi::middle::{Arg, Cif, CodePtr, Type as FfiType};
 use libloading::Library;
 use rquickjs::{
-    ArrayBuffer, Ctx, Function, Result, TypedArray, Value,
+    ArrayBuffer, BigInt, Coerced, Ctx, Exception, FromJs, Function, Result, Value,
     module::{Declarations, Exports, ModuleDef},
+    qjs,
 };
-use std::collections::HashMap;
-use std::ffi::{CString, c_char, c_void};
-use std::sync::Mutex;
+use std::{
+    collections::HashMap,
+    ffi::{CStr, CString, c_char, c_void},
+    ptr,
+    sync::{Arc, Mutex},
+};
 
-static LIBRARIES: Mutex<Option<HashMap<u64, Library>>> = Mutex::new(None);
+static LIBRARIES: Mutex<Option<HashMap<u64, Arc<Library>>>> = Mutex::new(None);
 static NEXT_HANDLE: Mutex<u64> = Mutex::new(1);
 
-fn get_libraries() -> std::sync::MutexGuard<'static, Option<HashMap<u64, Library>>> {
+fn get_libraries() -> std::sync::MutexGuard<'static, Option<HashMap<u64, Arc<Library>>>> {
     let mut guard = LIBRARIES.lock().unwrap();
     if guard.is_none() {
         *guard = Some(HashMap::new());
@@ -26,233 +30,360 @@ fn next_handle() -> u64 {
     handle
 }
 
-fn parse_type(type_name: &str) -> Result<FfiType> {
-    match type_name {
-        "void" => Ok(FfiType::void()),
-        "bool" => Ok(FfiType::u8()),
-        "i8" => Ok(FfiType::i8()),
-        "i16" => Ok(FfiType::i16()),
-        "i32" => Ok(FfiType::i32()),
-        "i64" => Ok(FfiType::i64()),
-        "u8" => Ok(FfiType::u8()),
-        "u16" => Ok(FfiType::u16()),
-        "u32" => Ok(FfiType::u32()),
-        "u64" => Ok(FfiType::u64()),
-        "f32" => Ok(FfiType::f32()),
-        "f64" => Ok(FfiType::f64()),
-        "pointer" | "string" | "cstring" => Ok(FfiType::pointer()),
-        "usize" => Ok(FfiType::usize()),
-        "isize" => Ok(FfiType::isize()),
-        _ => Err(rquickjs::Error::Exception),
+#[derive(Clone, Copy)]
+enum NativeType {
+    Void,
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    F32,
+    F64,
+    Usize,
+    Isize,
+    Pointer,
+    String,
+}
+
+impl NativeType {
+    fn parse(ctx: &Ctx<'_>, name: &str) -> Result<Self> {
+        Ok(match name {
+            "void" => Self::Void,
+            "bool" => Self::Bool,
+            "i8" => Self::I8,
+            "i16" => Self::I16,
+            "i32" => Self::I32,
+            "i64" => Self::I64,
+            "u8" => Self::U8,
+            "u16" => Self::U16,
+            "u32" => Self::U32,
+            "u64" => Self::U64,
+            "f32" => Self::F32,
+            "f64" => Self::F64,
+            "usize" => Self::Usize,
+            "isize" => Self::Isize,
+            "pointer" => Self::Pointer,
+            "string" | "cstring" => Self::String,
+            _ => {
+                return Err(Exception::throw_type(
+                    ctx,
+                    &format!("Unknown FFI type: {name}"),
+                ));
+            }
+        })
+    }
+
+    fn ffi_type(self) -> FfiType {
+        match self {
+            Self::Void => FfiType::void(),
+            Self::Bool | Self::U8 => FfiType::u8(),
+            Self::I8 => FfiType::i8(),
+            Self::I16 => FfiType::i16(),
+            Self::I32 => FfiType::i32(),
+            Self::I64 => FfiType::i64(),
+            Self::U16 => FfiType::u16(),
+            Self::U32 => FfiType::u32(),
+            Self::U64 => FfiType::u64(),
+            Self::F32 => FfiType::f32(),
+            Self::F64 => FfiType::f64(),
+            Self::Usize => FfiType::usize(),
+            Self::Isize => FfiType::isize(),
+            Self::Pointer | Self::String => FfiType::pointer(),
+        }
     }
 }
 
-fn store_bytes<T: Copy + 'static>(value: T) -> (Box<Vec<u8>>, Arg) {
-    let size = std::mem::size_of::<T>();
-    let mut storage = vec![0u8; size];
-    unsafe {
-        (storage.as_mut_ptr() as *mut T).write(value);
-    }
-    let arg = Arg::new(&storage[0]);
-    (Box::new(storage), arg)
+// Values remain in this vector until the native function and result conversion
+// finish. Each field has the alignment required by its declared C type.
+enum Argument<'js> {
+    I8(i8),
+    I16(i16),
+    I32(i32),
+    I64(i64),
+    U8(u8),
+    U16(u16),
+    U32(u32),
+    U64(u64),
+    F32(f32),
+    F64(f64),
+    Usize(usize),
+    Isize(isize),
+    Pointer(*mut c_void),
+    String {
+        ptr: *const c_char,
+        _value: CString,
+    },
+    Buffer {
+        ptr: *mut c_void,
+        value: Value<'js>,
+        buffer: Option<ArrayBuffer<'js>>,
+    },
 }
 
-/// Convert a JS value to an FFI argument, keeping backing storage alive.
-/// Returns the backing storage (must outlive the call) and the libffi Arg.
-fn value_to_arg<'js>(value: Value<'js>, type_name: &str) -> Result<(Box<dyn Send>, Arg)> {
-    match type_name {
-        "void" => {
-            let (storage, arg) = store_bytes(0i32);
-            Ok((storage, arg))
+impl Argument<'_> {
+    fn as_ffi_arg(&self) -> Arg {
+        match self {
+            Self::I8(v) => Arg::new(v),
+            Self::I16(v) => Arg::new(v),
+            Self::I32(v) => Arg::new(v),
+            Self::I64(v) => Arg::new(v),
+            Self::U8(v) => Arg::new(v),
+            Self::U16(v) => Arg::new(v),
+            Self::U32(v) => Arg::new(v),
+            Self::U64(v) => Arg::new(v),
+            Self::F32(v) => Arg::new(v),
+            Self::F64(v) => Arg::new(v),
+            Self::Usize(v) => Arg::new(v),
+            Self::Isize(v) => Arg::new(v),
+            Self::Pointer(v) => Arg::new(v),
+            Self::String { ptr, .. } => Arg::new(ptr),
+            Self::Buffer { ptr, .. } => Arg::new(ptr),
         }
-        "bool" => {
-            let b = value.as_bool().unwrap_or(false);
-            let (storage, arg) = store_bytes::<u8>(if b { 1 } else { 0 });
-            Ok((storage, arg))
-        }
-        "i8" => {
-            let v = value.as_int().unwrap_or(0) as i8;
-            let (storage, arg) = store_bytes(v);
-            Ok((storage, arg))
-        }
-        "i16" => {
-            let v = value.as_int().unwrap_or(0) as i16;
-            let (storage, arg) = store_bytes(v);
-            Ok((storage, arg))
-        }
-        "i32" => {
-            let v = value.as_int().unwrap_or(0) as i32;
-            let (storage, arg) = store_bytes(v);
-            Ok((storage, arg))
-        }
-        "i64" => {
-            let v = value
-                .as_float()
-                .unwrap_or(value.as_int().unwrap_or(0) as f64) as i64;
-            let (storage, arg) = store_bytes(v);
-            Ok((storage, arg))
-        }
-        "u8" => {
-            let v = value.as_int().unwrap_or(0) as u8;
-            let (storage, arg) = store_bytes(v);
-            Ok((storage, arg))
-        }
-        "u16" => {
-            let v = value.as_int().unwrap_or(0) as u16;
-            let (storage, arg) = store_bytes(v);
-            Ok((storage, arg))
-        }
-        "u32" => {
-            let v = value.as_int().unwrap_or(0) as u32;
-            let (storage, arg) = store_bytes(v);
-            Ok((storage, arg))
-        }
-        "u64" => {
-            let v = value
-                .as_float()
-                .unwrap_or(value.as_int().unwrap_or(0) as f64) as u64;
-            let (storage, arg) = store_bytes(v);
-            Ok((storage, arg))
-        }
-        "f32" => {
-            let v = value.as_float().unwrap_or(0.0) as f32;
-            let (storage, arg) = store_bytes(v);
-            Ok((storage, arg))
-        }
-        "f64" => {
-            let v = value.as_float().unwrap_or(0.0);
-            let (storage, arg) = store_bytes(v);
-            Ok((storage, arg))
-        }
-        "usize" => {
-            let v = value.as_int().unwrap_or(0) as usize;
-            let (storage, arg) = store_bytes(v);
-            Ok((storage, arg))
-        }
-        "isize" => {
-            let v = value.as_int().unwrap_or(0) as isize;
-            let (storage, arg) = store_bytes(v);
-            Ok((storage, arg))
-        }
-        "pointer" => {
-            let addr: usize = if value.is_null() || value.is_undefined() {
-                0
-            } else if let Ok(bytes) = value_bytes(value.clone()) {
-                if bytes.is_empty() {
-                    0
-                } else {
-                    let leaked: *mut u8 = Box::into_raw(bytes.into_boxed_slice()) as *mut u8;
-                    leaked as usize
-                }
-            } else if let Some(n) = value.as_int() {
-                n as usize
-            } else if let Some(n) = value.as_float() {
-                n as usize
-            } else {
-                0
-            };
-            // For non-null array pointers we intentionally leak; callers must
-            // keep the JS buffer alive for the duration of the call.
-            let (storage, arg) = store_bytes(addr);
-            Ok((storage, arg))
-        }
-        "string" | "cstring" => {
-            let s = if let Some(s) = value.as_string() {
-                s.to_string()?
-            } else {
-                String::new()
-            };
-            let cstring = CString::new(s).map_err(|_| rquickjs::Error::Exception)?;
-            let ptr = cstring.as_ptr() as usize;
-            // Leak the CString; the JS API expects the caller to manage lifetime.
-            std::mem::forget(cstring);
-            let (storage, arg) = store_bytes(ptr);
-            Ok((storage, arg))
-        }
-        _ => Err(rquickjs::Error::Exception),
     }
 }
 
-fn value_bytes<'js>(value: Value<'js>) -> Result<Vec<u8>> {
-    if let Ok(ab) = value.get::<ArrayBuffer<'js>>() {
-        // Safety: copy before the native call can outlive the JS view.
-        unsafe { ab.as_bytes() }
-            .map(<[u8]>::to_vec)
-            .ok_or(rquickjs::Error::Exception)
-    } else if let Ok(ta) = value.get::<TypedArray<'js, u8>>() {
-        // Safety: no JS runs while copying the view.
-        unsafe { ta.as_bytes() }
-            .map(<[u8]>::to_vec)
-            .ok_or(rquickjs::Error::Exception)
+fn integer<'js>(ctx: &Ctx<'js>, value: &Value<'js>, min: i128, max: i128) -> Result<i128> {
+    let number = if value.is_big_int() {
+        let text = Coerced::<String>::from_js(ctx, value.clone())?.0;
+        text.parse::<i128>()
+            .map_err(|_| Exception::throw_range(ctx, "FFI integer is out of range"))?
+    } else if let Some(number) = value.as_number() {
+        const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+        if !number.is_finite() || number.fract() != 0.0 || number.abs() > MAX_SAFE_INTEGER {
+            return Err(Exception::throw_range(
+                ctx,
+                "FFI integer must be a safe integer or BigInt",
+            ));
+        }
+        number as i128
     } else {
-        Err(rquickjs::Error::Exception)
+        return Err(Exception::throw_type(
+            ctx,
+            "FFI integer must be a number or BigInt",
+        ));
+    };
+    if number < min || number > max {
+        return Err(Exception::throw_range(ctx, "FFI integer is out of range"));
     }
+    Ok(number)
 }
 
-unsafe fn result_to_value<'js>(
-    ctx: &Ctx<'js>,
-    result: *mut c_void,
-    type_name: &str,
-) -> Result<Value<'js>> {
-    // libffi returns small values (<= pointer size) directly in the `result`
-    // word; larger values are returned via a hidden pointer. We treat all
-    // scalar/pointer returns as the value itself.
-    // libffi returns scalar values directly in the `result` word/pointer.
-    // Interpret the bits of `result` itself rather than dereferencing it.
-    let bits = result as usize;
-    match type_name {
-        "void" => Ok(Value::new_undefined(ctx.clone())),
-        "bool" => Ok(Value::new_bool(ctx.clone(), (bits as u8) != 0)),
-        "i8" => Ok(Value::new_int(ctx.clone(), bits as i8 as i32)),
-        "i16" => Ok(Value::new_int(ctx.clone(), bits as i16 as i32)),
-        "i32" => Ok(Value::new_int(ctx.clone(), bits as i32)),
-        "i64" => Ok(Value::new_float(ctx.clone(), bits as i64 as f64)),
-        "u8" => Ok(Value::new_int(ctx.clone(), bits as u8 as i32)),
-        "u16" => Ok(Value::new_int(ctx.clone(), bits as u16 as i32)),
-        "u32" => Ok(Value::new_int(ctx.clone(), bits as u32 as i32)),
-        "u64" => Ok(Value::new_float(ctx.clone(), bits as u64 as f64)),
-        "f32" => Ok(Value::new_float(
-            ctx.clone(),
-            f32::from_bits(bits as u32) as f64,
-        )),
-        "f64" => Ok(Value::new_float(ctx.clone(), f64::from_bits(bits as u64))),
-        "usize" => Ok(Value::new_float(ctx.clone(), bits as f64)),
-        "isize" => Ok(Value::new_float(ctx.clone(), bits as isize as f64)),
-        "pointer" => {
-            let ptr = result as usize;
-            if ptr == 0 {
-                Ok(Value::new_null(ctx.clone()))
+fn argument<'js>(ctx: &Ctx<'js>, value: Value<'js>, ty: NativeType) -> Result<Argument<'js>> {
+    macro_rules! int_arg {
+        ($variant:ident, $ty:ty) => {
+            Argument::$variant(integer(ctx, &value, <$ty>::MIN as i128, <$ty>::MAX as i128)? as $ty)
+        };
+    }
+    Ok(match ty {
+        NativeType::Void => {
+            return Err(Exception::throw_type(
+                ctx,
+                "void is not a valid FFI parameter type",
+            ));
+        }
+        NativeType::Bool => Argument::U8(
+            value
+                .as_bool()
+                .ok_or_else(|| Exception::throw_type(ctx, "FFI bool must be a boolean"))?
+                as u8,
+        ),
+        NativeType::I8 => int_arg!(I8, i8),
+        NativeType::I16 => int_arg!(I16, i16),
+        NativeType::I32 => int_arg!(I32, i32),
+        NativeType::I64 => int_arg!(I64, i64),
+        NativeType::U8 => int_arg!(U8, u8),
+        NativeType::U16 => int_arg!(U16, u16),
+        NativeType::U32 => int_arg!(U32, u32),
+        NativeType::U64 => int_arg!(U64, u64),
+        NativeType::Usize => int_arg!(Usize, usize),
+        NativeType::Isize => int_arg!(Isize, isize),
+        NativeType::F32 | NativeType::F64 => {
+            let number = value
+                .as_number()
+                .ok_or_else(|| Exception::throw_type(ctx, "FFI float must be a number"))?;
+            if matches!(ty, NativeType::F32) {
+                if number.is_finite() && number.abs() > f32::MAX as f64 {
+                    return Err(Exception::throw_range(ctx, "FFI f32 is out of range"));
+                }
+                Argument::F32(number as f32)
             } else {
-                Ok(Value::new_float(ctx.clone(), ptr as f64))
+                Argument::F64(number)
             }
         }
-        "string" | "cstring" => {
-            let ptr = result as *const c_char;
+        NativeType::String => {
+            let text = value
+                .as_string()
+                .ok_or_else(|| Exception::throw_type(ctx, "FFI string must be a string"))?
+                .to_string()?;
+            let text = CString::new(text)
+                .map_err(|_| Exception::throw_type(ctx, "FFI string contains a NUL byte"))?;
+            Argument::String {
+                ptr: text.as_ptr(),
+                _value: text,
+            }
+        }
+        NativeType::Pointer => {
+            if value.is_null() || value.is_undefined() {
+                Argument::Pointer(ptr::null_mut())
+            } else if unsafe {
+                qjs::JS_IsArrayBuffer(value.as_raw())
+                    || qjs::JS_GetTypedArrayType(value.as_raw()) >= 0
+            } {
+                Argument::Buffer {
+                    ptr: ptr::null_mut(),
+                    value,
+                    buffer: None,
+                }
+            } else {
+                let address = integer(ctx, &value, 0, usize::MAX as i128)? as usize;
+                Argument::Pointer(address as *mut c_void)
+            }
+        }
+    })
+}
+
+// Resolve buffers only after all conversions and symbol lookup. From this point
+// until the native call returns, no JavaScript may run or detach/resize them.
+fn resolve_buffer<'js>(ctx: &Ctx<'js>, arg: &mut Argument<'js>) -> Result<()> {
+    let Argument::Buffer { ptr, value, buffer } = arg else {
+        return Ok(());
+    };
+    let mut offset = 0 as qjs::size_t;
+    let buffer_value = if unsafe { qjs::JS_IsArrayBuffer(value.as_raw()) } {
+        value.clone()
+    } else {
+        // JS_GetTypedArrayBuffer validates detached and out-of-bounds views.
+        let raw = unsafe {
+            qjs::JS_GetTypedArrayBuffer(
+                ctx.as_raw().as_ptr(),
+                value.as_raw(),
+                &mut offset,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if unsafe { qjs::JS_IsException(raw) } {
+            let _ = ctx.catch();
+            return Err(Exception::throw_type(
+                ctx,
+                "FFI buffer is detached or out of bounds",
+            ));
+        }
+        // Safety: the QuickJS function returned an owned reference from this context.
+        unsafe { Value::from_raw(ctx.clone(), raw) }
+    };
+    if !unsafe { qjs::JS_IsArrayBuffer(buffer_value.as_raw()) } {
+        return Err(Exception::throw_type(
+            ctx,
+            "FFI does not accept SharedArrayBuffer",
+        ));
+    }
+    if unsafe { qjs::JS_IsImmutableArrayBuffer(buffer_value.as_raw()) } != 0 {
+        return Err(Exception::throw_type(
+            ctx,
+            "FFI does not accept immutable ArrayBuffer",
+        ));
+    }
+    let Some(backing) = ArrayBuffer::from_value(buffer_value) else {
+        let _ = ctx.catch();
+        return Err(Exception::throw_type(ctx, "FFI buffer is detached"));
+    };
+    let Some(raw) = backing.as_raw() else {
+        let _ = ctx.catch();
+        return Err(Exception::throw_type(ctx, "FFI buffer is detached"));
+    };
+    let offset = usize::try_from(offset)
+        .map_err(|_| Exception::throw_range(ctx, "FFI buffer offset is out of range"))?;
+    if offset > raw.len() {
+        return Err(Exception::throw_type(ctx, "FFI buffer is out of bounds"));
+    }
+    // Safety: offset was validated against the live backing buffer. Its JS
+    // object is rooted in `buffer` until after the synchronous native call.
+    *ptr = unsafe { raw.cast::<u8>().as_ptr().add(offset).cast() };
+    *buffer = Some(backing);
+    Ok(())
+}
+
+// libffi may write a full ffi_arg for small integer results. The initialized
+// slot is large and aligned enough for every scalar type supported here.
+#[repr(C, align(16))]
+struct ReturnSlot([u8; 16]);
+
+unsafe fn read_result<'js>(
+    ctx: &Ctx<'js>,
+    slot: &ReturnSlot,
+    ty: NativeType,
+) -> Result<Value<'js>> {
+    let addr = slot.0.as_ptr();
+    let word = || unsafe { addr.cast::<usize>().read() };
+    let bigint_signed = |n| BigInt::from_i64(ctx.clone(), n).map(Value::from_big_int);
+    let bigint_unsigned = |n| BigInt::from_u64(ctx.clone(), n).map(Value::from_big_int);
+    match ty {
+        NativeType::Void => Ok(Value::new_undefined(ctx.clone())),
+        NativeType::Bool => Ok(Value::new_bool(ctx.clone(), word() as u8 != 0)),
+        NativeType::I8 => Ok(Value::new_int(ctx.clone(), word() as i8 as i32)),
+        NativeType::I16 => Ok(Value::new_int(ctx.clone(), word() as i16 as i32)),
+        NativeType::I32 => Ok(Value::new_int(ctx.clone(), word() as i32)),
+        NativeType::U8 => Ok(Value::new_int(ctx.clone(), word() as u8 as i32)),
+        NativeType::U16 => Ok(Value::new_int(ctx.clone(), word() as u16 as i32)),
+        NativeType::U32 => Ok(Value::new_float(ctx.clone(), word() as u32 as f64)),
+        NativeType::I64 => bigint_signed(unsafe { addr.cast::<i64>().read() }),
+        NativeType::U64 => bigint_unsigned(unsafe { addr.cast::<u64>().read() }),
+        NativeType::F32 => Ok(Value::new_float(
+            ctx.clone(),
+            unsafe { addr.cast::<f32>().read() } as f64,
+        )),
+        NativeType::F64 => Ok(Value::new_float(ctx.clone(), unsafe {
+            addr.cast::<f64>().read()
+        })),
+        NativeType::Usize => bigint_unsigned(unsafe { addr.cast::<usize>().read() } as u64),
+        NativeType::Isize => bigint_signed(unsafe { addr.cast::<isize>().read() } as i64),
+        NativeType::Pointer => {
+            let ptr = unsafe { addr.cast::<*mut c_void>().read() };
             if ptr.is_null() {
                 Ok(Value::new_null(ctx.clone()))
             } else {
-                // SAFETY: `ptr` is either null-checked above or points to a valid
-                // NUL-terminated C string provided by user-supplied FFI call.
-                let cstr = unsafe { std::ffi::CStr::from_ptr(ptr) };
-                let s = cstr.to_str().unwrap_or("").to_string();
-                let js_str = rquickjs::String::from_str(ctx.clone(), &s)?;
-                Ok(Value::from_string(js_str))
+                bigint_unsigned(ptr as usize as u64)
             }
         }
-        _ => Err(rquickjs::Error::Exception),
+        NativeType::String => {
+            let ptr = unsafe { addr.cast::<*const c_char>().read() };
+            if ptr.is_null() {
+                return Ok(Value::new_null(ctx.clone()));
+            }
+            // The caller must ensure returned pointers name valid NUL-terminated strings.
+            let text = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
+            Ok(Value::from_string(rquickjs::String::from_str(
+                ctx.clone(),
+                &text,
+            )?))
+        }
     }
 }
 
 fn ffi_open<'js>(ctx: Ctx<'js>, path: String) -> Result<Value<'js>> {
-    let lib = unsafe { Library::new(path).map_err(|_| rquickjs::Error::Exception)? };
+    let lib = unsafe {
+        Library::new(path).map_err(|error| {
+            Exception::throw_type(&ctx, &format!("Cannot open FFI library: {error}"))
+        })?
+    };
     let handle = next_handle();
-    get_libraries().as_mut().unwrap().insert(handle, lib);
+    get_libraries()
+        .as_mut()
+        .unwrap()
+        .insert(handle, Arc::new(lib));
     Ok(Value::new_float(ctx, handle as f64))
 }
 
 fn ffi_close(_ctx: Ctx, handle: f64) -> Result<()> {
-    let handle = handle as u64;
-    get_libraries().as_mut().unwrap().remove(&handle);
+    let library = get_libraries().as_mut().unwrap().remove(&(handle as u64));
+    // Unloading can run native destructors, so release the registry lock first.
+    drop(library);
     Ok(())
 }
 
@@ -264,50 +395,64 @@ fn ffi_call<'js>(
     ret_type: String,
     args: Vec<Value<'js>>,
 ) -> Result<Value<'js>> {
-    let handle = handle as u64;
-    let libraries = get_libraries();
-    let lib = libraries
+    if arg_types.len() != args.len() {
+        return Err(Exception::throw_type(
+            &ctx,
+            "FFI argument count does not match parameter types",
+        ));
+    }
+    let types = arg_types
+        .iter()
+        .map(|name| NativeType::parse(&ctx, name))
+        .collect::<Result<Vec<_>>>()?;
+    if types.iter().any(|ty| matches!(ty, NativeType::Void)) {
+        return Err(Exception::throw_type(
+            &ctx,
+            "void is not a valid FFI parameter type",
+        ));
+    }
+    let ret_type = NativeType::parse(&ctx, &ret_type)?;
+    let mut values = args
+        .into_iter()
+        .zip(types.iter().copied())
+        .map(|(value, ty)| argument(&ctx, value, ty))
+        .collect::<Result<Vec<_>>>()?;
+    let lib = get_libraries()
         .as_ref()
         .unwrap()
-        .get(&handle)
-        .ok_or(rquickjs::Error::Exception)?;
-
-    let cif_arg_types: Vec<FfiType> = arg_types
-        .iter()
-        .map(|t| parse_type(t))
-        .collect::<Result<Vec<_>>>()?;
-    let cif_ret_type = parse_type(&ret_type)?;
-
-    let cif = Cif::new(cif_arg_types.into_iter(), cif_ret_type);
-
-    let mut ffi_args: Vec<Arg> = Vec::with_capacity(args.len());
-    let mut _storages: Vec<Box<dyn Send>> = Vec::with_capacity(args.len());
-    for (i, arg) in args.into_iter().enumerate() {
-        let type_name = arg_types.get(i).ok_or(rquickjs::Error::Exception)?;
-        let (storage, ffi_arg) = value_to_arg(arg, type_name)?;
-        _storages.push(storage);
-        ffi_args.push(ffi_arg);
+        .get(&(handle as u64))
+        .cloned()
+        .ok_or_else(|| Exception::throw_type(&ctx, "Invalid FFI library handle"))?;
+    let code: *mut c_void = unsafe {
+        *lib.get::<*mut c_void>(symbol.as_bytes()).map_err(|error| {
+            Exception::throw_type(&ctx, &format!("Cannot find FFI symbol: {error}"))
+        })?
+    };
+    let cif = Cif::new(types.iter().map(|ty| ty.ffi_type()), ret_type.ffi_type());
+    for value in &mut values {
+        resolve_buffer(&ctx, value)?;
     }
-
-    let code_ptr: *mut c_void = unsafe {
-        let sym: libloading::Symbol<'_, *mut c_void> = lib
-            .get(symbol.as_bytes())
-            .map_err(|_| rquickjs::Error::Exception)?;
-        *sym
+    let ffi_args: Vec<Arg> = values.iter().map(Argument::as_ffi_arg).collect();
+    let mut output = ReturnSlot([0; 16]);
+    let out_ptr = if matches!(ret_type, NativeType::Void) {
+        ptr::null_mut()
+    } else {
+        output.0.as_mut_ptr().cast()
     };
-
-    let result: *mut c_void = unsafe {
-        if ffi_args.is_empty() {
-            cif.call(CodePtr(code_ptr), &[])
-        } else {
-            cif.call(CodePtr(code_ptr), &ffi_args)
-        }
-    };
-
-    unsafe { result_to_value(&ctx, result, &ret_type) }
+    // Safety: validated argument storage and return slot match the declared CIF.
+    // As with any FFI, the caller must supply the real symbol signature and
+    // valid raw pointers. JS is not re-entered during the synchronous call.
+    unsafe {
+        libffi::raw::ffi_call(
+            cif.as_raw_ptr(),
+            Some(*CodePtr(code).as_safe_fun()),
+            out_ptr,
+            ffi_args.as_ptr().cast::<*mut c_void>() as *mut *mut c_void,
+        );
+        read_result(&ctx, &output, ret_type)
+    }
 }
 
-/// Native module exposing the low-level FFI operations used by the `vole:ffi` JS shim.
 pub struct FfiRawModule;
 
 impl ModuleDef for FfiRawModule {
@@ -326,8 +471,6 @@ impl ModuleDef for FfiRawModule {
     }
 }
 
-/// Legacy global init is now a no-op for `vole:ffi`.
-/// All FFI helpers are provided through the native module `vole:raw:ffi`.
 pub fn init(_ctx: &Ctx) -> Result<()> {
     Ok(())
 }
