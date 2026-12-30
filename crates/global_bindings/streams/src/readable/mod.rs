@@ -16,7 +16,10 @@ pub use byte_controller::{
     readable_byte_stream_controller_enqueue_bytes,
     readable_byte_stream_controller_enqueue_bytes_borrowed,
 };
-pub(crate) use default_controller::ReadableStreamDefaultController;
+pub(crate) use default_controller::{
+    ReadableStreamDefaultController,
+    readable_stream_default_controller_enqueue_value_strict,
+};
 pub use default_controller::{
     NativePull, NativePullFn, NativePullResult, ReadableStreamDefaultControllerClass,
     readable_stream_default_controller_close_stream,

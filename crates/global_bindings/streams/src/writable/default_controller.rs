@@ -1,3 +1,4 @@
+use crate::utils::traced_promise::upon_promise;
 use rquickjs::{
     Class, Ctx, Error, Exception, Function, JsLifetime, Object, Promise, Result, Symbol, Value,
     class::{JsClass, OwnedBorrowMut, Trace},
@@ -8,7 +9,7 @@ use rquickjs::{
 use vole_core::{
     option::{Null, Undefined},
     primordials::Primordial,
-    promise::{PromisePrimordials, promise_resolved_with, upon_promise},
+    promise::{PromisePrimordials, promise_resolved_with},
     queue::QueueWithSizes,
 };
 use vole_global_events::AbortControllerRef as AbortController;
@@ -179,8 +180,11 @@ impl<'js> WritableStreamDefaultController<'js> {
         // Let startPromise be a promise resolved with startResult.
         let start_promise = promise_resolved_with(&ctx, &promise_primordials, Ok(start_result))?;
 
-        let _ = upon_promise::<Value<'js>, _>(ctx.clone(), start_promise, {
-            move |ctx, result| {
+        let _ = upon_promise::<_, Value<'js>, _>(
+            ctx.clone(),
+            start_promise,
+            objects_class,
+            |ctx, objects_class, result| {
                 let mut objects =
                     WritableStreamObjects::from_class_no_writer(objects_class).refresh_writer();
                 match result {
@@ -203,8 +207,8 @@ impl<'js> WritableStreamDefaultController<'js> {
                     }
                 }
                 Ok(())
-            }
-        })?;
+            },
+        )?;
 
         Ok(())
     }
@@ -440,25 +444,30 @@ impl<'js> WritableStreamDefaultController<'js> {
             .controller
             .writable_stream_default_controller_clear_algorithms();
 
-        upon_promise::<Value<'js>, ()>(ctx, sink_close_promise, |ctx, result| {
-            let objects = WritableStreamObjects::from_class(objects_class);
-            match result {
-                // Upon fulfillment of sinkClosePromise,
-                Ok(_) => {
-                    // Perform ! WritableStreamFinishInFlightClose(stream).
-                    WritableStream::writable_stream_finish_in_flight_close(objects)?;
+        upon_promise::<_, Value<'js>, ()>(
+            ctx,
+            sink_close_promise,
+            objects_class,
+            |ctx, objects_class, result| {
+                let objects = WritableStreamObjects::from_class(objects_class);
+                match result {
+                    // Upon fulfillment of sinkClosePromise,
+                    Ok(_) => {
+                        // Perform ! WritableStreamFinishInFlightClose(stream).
+                        WritableStream::writable_stream_finish_in_flight_close(objects)?;
+                    }
+                    // Upon rejection of sinkClosePromise with reason reason,
+                    Err(reason) => {
+                        // Perform ! WritableStreamFinishInFlightCloseWithError(stream, reason).
+                        WritableStream::writable_stream_finish_in_flight_close_with_error(
+                            ctx, objects, reason,
+                        )?;
+                    }
                 }
-                // Upon rejection of sinkClosePromise with reason reason,
-                Err(reason) => {
-                    // Perform ! WritableStreamFinishInFlightCloseWithError(stream, reason).
-                    WritableStream::writable_stream_finish_in_flight_close_with_error(
-                        ctx, objects, reason,
-                    )?;
-                }
-            }
 
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
 
         Ok(objects)
     }
@@ -478,9 +487,11 @@ impl<'js> WritableStreamDefaultController<'js> {
         let (sink_write_promise, objects_class) = Self::write_algorithm(&ctx, objects, chunk)?;
 
         // Upon fulfillment of sinkWritePromise,
-        upon_promise::<Value<'js>, ()>(ctx, sink_write_promise, {
-            let objects_class = objects_class.clone();
-            |ctx, result| {
+        upon_promise::<_, Value<'js>, ()>(
+            ctx,
+            sink_write_promise,
+            objects_class.clone(),
+            |ctx, objects_class, result| {
                 let mut objects = WritableStreamObjects::from_class(objects_class).refresh_writer();
                 match result {
                     Ok(_) => {
@@ -530,8 +541,8 @@ impl<'js> WritableStreamDefaultController<'js> {
                 }
 
                 Ok(())
-            }
-        })?;
+            },
+        )?;
 
         Ok(WritableStreamObjects::from_class(objects_class))
     }

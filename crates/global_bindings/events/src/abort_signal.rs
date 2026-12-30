@@ -55,7 +55,7 @@ fn abort_signal_get_reason<'js>(this: This<Class<'js, AbortSignal<'js>>>) -> Res
 }
 
 fn abort_signal_abort<'js>(ctx: Ctx<'js>, reason: Opt<Value<'js>>) -> Result<Value<'js>> {
-    let reason = match reason.0 {
+    let reason = match reason.0.filter(|reason| !reason.is_undefined()) {
         Some(r) => r,
         None => dom_exception_value(
             &ctx,

@@ -55,7 +55,7 @@ impl<'js> QueuingStrategy<'js> {
                 high_water_mark: Some(high_water_mark),
                 ..
             }) => {
-                let high_water_mark = high_water_mark.as_number().unwrap_or(f64::NAN);
+                let high_water_mark = rquickjs::Coerced::<f64>::from_js(ctx, high_water_mark)?.0;
                 // If highWaterMark is NaN or highWaterMark < 0, throw a RangeError exception.
                 if high_water_mark.is_nan() || high_water_mark < 0.0 {
                     Err(Exception::throw_range(ctx, "Invalid highWaterMark"))

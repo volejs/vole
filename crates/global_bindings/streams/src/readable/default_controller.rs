@@ -1,3 +1,4 @@
+use crate::utils::traced_promise::upon_promise;
 use rquickjs::{
     Class, Ctx, Error, Exception, JsLifetime, Object, Promise, Result, Value,
     class::{OwnedBorrow, OwnedBorrowMut, Trace},
@@ -7,7 +8,7 @@ use rquickjs::{
 use std::{future, pin::Pin, rc::Rc};
 use vole_core::{
     option::{Null, Undefined},
-    promise::{promise_resolved_with, upon_promise},
+    promise::promise_resolved_with,
     queue::QueueWithSizes,
 };
 
@@ -207,9 +208,11 @@ impl<'js> ReadableStreamDefaultController<'js> {
         // Let startPromise be a promise resolved with startResult.
         let start_promise = promise_resolved_with(&ctx, &promise_primordials, Ok(start_result))?;
 
-        let _ = upon_promise::<Value<'js>, _>(ctx.clone(), start_promise, {
-            let objects_class = objects_class.clone();
-            move |ctx, result| {
+        let _ = upon_promise::<_, Value<'js>, _>(
+            ctx.clone(),
+            start_promise,
+            objects_class.clone(),
+            |ctx, objects_class, result| {
                 let mut objects =
                     ReadableStreamObjects::from_class_no_reader(objects_class).refresh_reader();
 
@@ -228,8 +231,8 @@ impl<'js> ReadableStreamDefaultController<'js> {
                     }
                 }
                 Ok(())
-            }
-        })?;
+            },
+        )?;
 
         Ok(objects_class.controller)
     }
@@ -267,9 +270,11 @@ impl<'js> ReadableStreamDefaultController<'js> {
         // Let pullPromise be the result of performing controller.[[pullAlgorithm]].
         let (pull_promise, objects_class) = Self::pull_algorithm(ctx.clone(), objects)?;
 
-        upon_promise::<Value<'js>, _>(ctx.clone(), pull_promise, {
-            let objects_class = objects_class.clone();
-            move |ctx, result| {
+        upon_promise::<_, Value<'js>, _>(
+            ctx.clone(),
+            pull_promise,
+            objects_class.clone(),
+            |ctx, objects_class, result| {
                 let mut objects =
                     ReadableStreamObjects::from_class_no_reader(objects_class).refresh_reader();
                 match result {
@@ -295,8 +300,8 @@ impl<'js> ReadableStreamDefaultController<'js> {
                         Ok(())
                     }
                 }
-            }
-        })?;
+            },
+        )?;
 
         Ok(ReadableStreamObjects::from_class(objects_class))
     }
@@ -845,6 +850,23 @@ pub fn readable_stream_default_controller_enqueue_value<'js>(
     controller: ReadableStreamDefaultControllerClass<'js>,
     chunk: Value<'js>,
 ) -> Result<()> {
+    enqueue_value(ctx, controller, chunk, false)
+}
+
+pub(crate) fn readable_stream_default_controller_enqueue_value_strict<'js>(
+    ctx: Ctx<'js>,
+    controller: ReadableStreamDefaultControllerClass<'js>,
+    chunk: Value<'js>,
+) -> Result<()> {
+    enqueue_value(ctx, controller, chunk, true)
+}
+
+fn enqueue_value<'js>(
+    ctx: Ctx<'js>,
+    controller: ReadableStreamDefaultControllerClass<'js>,
+    chunk: Value<'js>,
+    strict: bool,
+) -> Result<()> {
     let objects =
         ReadableStreamObjects::from_default_controller(OwnedBorrowMut::from_class(controller));
 
@@ -852,7 +874,11 @@ pub fn readable_stream_default_controller_enqueue_value<'js>(
         .controller
         .readable_stream_default_controller_can_close_or_enqueue(&objects.stream)
     {
-        return Ok(()); // Silently ignore if can't enqueue
+        return if strict {
+            Err(Exception::throw_type(&ctx, "The stream is not in a state that permits enqueue"))
+        } else {
+            Ok(())
+        };
     }
 
     objects.with_reader(

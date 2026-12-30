@@ -44,7 +44,9 @@
 
 > vole 是**纯粹的 ECMAScript 运行时**，不是浏览器。本章所列 API 以 WinterTC 为参考，但会对浏览器、DOM、HTML、CSS 相关概念进行甄别：能用运行时概念替代的予以替代，无法替代的则明确抛弃。因此某些 WinterTC 接口（如 `ErrorEvent`、`PromiseRejectionEvent`、`onerror` 等）不会实现，而由运行时自身的错误/进程机制覆盖。
 
-### 1.1 Fetch and HTTP — ✅ 完成
+### 1.1 Fetch and HTTP — ✅ 基础功能已实现
+
+基础功能已实现，标准兼容性持续验证；此状态不代表全部相关标准测试通过。
 
 | API        | 状态 | 说明                                                          |
 | ---------- | :--: | ------------------------------------------------------------- |
@@ -64,7 +66,12 @@
 
 ### 1.3 Streams — ⚠️ 部分实现
 
-> 核心 ReadableStream / WritableStream / TransformStream 已可用，但**字节流（BYOB）接口缺失**。
+原生字节流与 BYOB 类已实现；标准兼容性仍需持续扩展 WPT 验证。
+当前选定的 Streams WPT 覆盖 BYOB buffer 校验、tee、完整 piping 文件组、
+Readable/Writable 生命周期，以及 Transform 的启动错误、背压、取消重入、
+flush、terminate 和队列策略；pending 回调另有原生 GC 回归。
+不代表全部 Streams 标准测试通过。包含 `structuredClone` transfer-list 的
+`read-min` 和 detached-buffer 用例仍受该基础设施缺口阻塞。
 
 | API                                | 状态 | 计划 | 说明                                             |
 | ---------------------------------- | :--: | :--: | ------------------------------------------------ |
@@ -73,14 +80,14 @@
 | `ReadableStreamDefaultController`  |  ✅  |  —   | enqueue()/close()/error()/desiredSize            |
 | `WritableStream`                   |  ✅  |  —   | 构造函数 + getWriter() + locked                  |
 | `WritableStreamDefaultWriter`      |  ✅  |  —   | write()/close()/abort() + releaseLock() + closed |
-| `WritableStreamDefaultController`  |  ✅  |  —   | error()                                          |
+| `WritableStreamDefaultController`  |  ✅  |  —   | error()/signal                                  |
 | `TransformStream`                  |  ✅  |  —   | 构造函数 + readable/writable                     |
 | `TransformStreamDefaultController` |  ✅  |  —   | enqueue()/error()/terminate()                    |
 | `ByteLengthQueuingStrategy`        |  ✅  |  —   | 简单策略对象                                     |
 | `CountQueuingStrategy`             |  ✅  |  —   | 简单策略对象                                     |
-| `ReadableByteStreamController`     |  ❌  |  P1  | 字节流 controller                                |
-| `ReadableStreamBYOBReader`         |  ❌  |  P1  | 字节流 reader                                    |
-| `ReadableStreamBYOBRequest`        |  ❌  |  P1  | 字节流请求对象                                   |
+| `ReadableByteStreamController`     |  ✅  |  —   | 原生字节流 controller，完整兼容性继续验证          |
+| `ReadableStreamBYOBReader`         |  ✅  |  —   | 原生 BYOB reader，含最小读取长度选项               |
+| `ReadableStreamBYOBRequest`        |  ✅  |  —   | view/respond()/respondWithNewView()              |
 
 ### 1.4 Encoding — ✅ 基本完成
 
@@ -274,7 +281,7 @@ P2 (下一冲刺)
   ├─ 包系统增强（独立全局缓存、私有 registry）
   └─ CLI 生态（`vole fmt` / `vole lint` / `vole bundle`）
 
-P3 (已完成 ✅)
+P3 (基础能力已实现 ✅，不代表全部相关标准测试通过)
   ├─ ReadableStream + fetch Response.body 改造
   ├─ ReadableStreamDefaultReader + Controller
   ├─ WritableStream + WritableStreamDefaultWriter + Controller
@@ -288,7 +295,7 @@ P3 (已完成 ✅)
   ├─ `vole run` 显式子命令
   └─ `vole:exec` 合并能力
 
-P4 (已完成 ✅)
+P4 (基础能力已实现 ✅，不代表全部相关标准测试通过)
   ├─ CompressionStream / DecompressionStream
   ├─ vole:udp + vole:socket (Unix)
   ├─ TextEncoderStream / TextDecoderStream

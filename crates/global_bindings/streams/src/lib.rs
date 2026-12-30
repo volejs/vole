@@ -8,6 +8,12 @@ mod writable;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod pipe_gc_tests;
+
+#[cfg(test)]
+mod controller_gc_tests;
+
 use queuing_strategy::{ByteLengthQueuingStrategy, CountQueuingStrategy};
 use readable::{
     ArrayConstructorPrimordials, IteratorPrimordials, ReadableByteStreamController,

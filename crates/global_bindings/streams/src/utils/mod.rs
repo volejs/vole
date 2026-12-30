@@ -1,3 +1,5 @@
+pub(crate) mod traced_promise;
+
 use rquickjs::{
     Class, Ctx, FromJs, IntoAtom, Object, Result, Value,
     class::{JsClass, OwnedBorrowMut},

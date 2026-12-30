@@ -309,34 +309,97 @@ async fn dispatch<'js>(
 ) -> Result<hyper::Response<hyper::body::Incoming>> {
     if let Some(abort_receiver) = abort_receiver {
         select! {
-            res = client.request(req) => res.map_err(|e| throw_fetch_failed(ctx, e)),
+            res = request_with_retry(client, req) => res.map_err(|e| throw_fetch_failed(ctx, e)),
             reason = abort_receiver.recv() => Err(ctx.throw(reason)),
         }
     } else {
-        client
-            .request(req)
+        request_with_retry(client, req)
             .await
             .map_err(|e| throw_fetch_failed(ctx, e))
     }
 }
+
+// A peer can close an idle HTTP/1 connection before the pool observes its FIN.
+// Hyper retries unstarted requests, but not requests already written to that
+// connection. RFC 9110 section 9.2.2 permits replaying an idempotent request in
+// this situation. Be conservative: empty GET/HEAD only, and one retry at most.
+async fn request_with_retry(
+    client: &HyperClient,
+    mut request: Request<BoxBody<Bytes, Infallible>>,
+) -> std::result::Result<hyper::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
+    let retry = if matches!(*request.method(), Method::GET | Method::HEAD)
+        && hyper::body::Body::is_end_stream(request.body())
+    {
+        let mut copy = Request::new(BoxBody::new(Full::new(Bytes::new())));
+        *copy.method_mut() = request.method().clone();
+        *copy.uri_mut() = request.uri().clone();
+        *copy.version_mut() = request.version();
+        *copy.headers_mut() = request.headers().clone();
+        Some(copy)
+    } else {
+        None
+    };
+    let connection = retry.as_ref().map(|_| {
+        hyper_util::client::legacy::connect::capture_connection(&mut request)
+    });
+
+    match client.request(request).await {
+        Err(error) if is_premature_response_close(&error) => {
+            if let Some(retry) = retry {
+                if let Some(connection) = connection.as_ref() {
+                    if let Some(metadata) = connection.connection_metadata().as_ref() {
+                        metadata.poison();
+                    }
+                }
+                // Reuse this client, including its Agent/TLS settings. A second
+                // failure is returned directly, never retried recursively.
+                return client.request(retry).await;
+            }
+            Err(error)
+        }
+        result => result,
+    }
+}
+
+fn is_premature_response_close(error: &hyper_util::client::legacy::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(error) = source {
+        if let Some(error) = error.downcast_ref::<hyper::Error>() {
+            return error.is_incomplete_message();
+        }
+        source = error.source();
+    }
+    false
+}
+
+#[cfg(test)]
+#[path = "http_retry_tests.rs"]
+mod http_retry_tests;
 
 // Per WHATWG Fetch, a network/connection failure rejects with exactly
 // `TypeError: Failed to fetch`. The AWS SDK retry classifier
 // (@smithy/service-error-classification) only retries a TypeError whose
 // `message` matches that string exactly (and `instanceof TypeError`), so we
 // build a real TypeError and attach the hyper error as `cause` for diagnostics.
-fn throw_fetch_failed(ctx: &Ctx<'_>, err: impl std::fmt::Display) -> rquickjs::Error {
+fn throw_fetch_failed(ctx: &Ctx<'_>, err: impl std::error::Error) -> rquickjs::Error {
     match new_type_error(ctx, err) {
         Ok(value) => ctx.throw(value),
         Err(_) => Exception::throw_type(ctx, "Failed to fetch"),
     }
 }
 
-fn new_type_error<'js>(ctx: &Ctx<'js>, err: impl std::fmt::Display) -> Result<Value<'js>> {
+fn new_type_error<'js>(ctx: &Ctx<'js>, err: impl std::error::Error) -> Result<Value<'js>> {
     let obj: Object = BasePrimordials::get(ctx)?
         .constructor_type_error
         .construct(("Failed to fetch",))?;
-    obj.set("cause", err.to_string())?;
+    let mut cause = err.to_string();
+    let mut source = err.source();
+    while let Some(error) = source {
+        cause.push_str(": ");
+        cause.push_str(&error.to_string());
+        source = error.source();
+    }
+    obj.set("cause", cause)?;
     Ok(obj.into_value())
 }
 

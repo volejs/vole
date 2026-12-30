@@ -1,17 +1,19 @@
+use vole_core::{primordials::Primordial, promise::{promise_resolved_with, ResolveablePromise}};
 use rquickjs::{
-    Class, Ctx, Exception, Function, JsLifetime, Object, Promise, Result, Value,
     class::{OwnedBorrowMut, Trace},
     prelude::{Opt, This},
-};
-use vole_core::{
-    primordials::Primordial,
-    promise::{ResolveablePromise, promise_resolved_with},
+    Class, Ctx, Exception, Function, JsLifetime, Object, Promise, Result, Value,
 };
 
-use crate::readable::{
-    ReadableStreamDefaultControllerClass, readable_stream_default_controller_close_stream,
-    readable_stream_default_controller_enqueue_value,
-    readable_stream_default_controller_error_stream,
+use crate::{
+    readable::stream::ReadableStreamState,
+    readable::{
+        readable_stream_default_controller_close_stream,
+        readable_stream_default_controller_enqueue_value_strict,
+        readable_stream_default_controller_error_stream, ReadableStreamDefaultControllerClass,
+    },
+
+    writable::WritableStream,
 };
 
 use super::stream::TransformStreamClass;
@@ -38,7 +40,7 @@ fn get_readable_default_controller<'js>(
     match &readable.controller {
         crate::readable::ReadableStreamControllerClass::ReadableStreamDefaultController(c) => {
             Some(c.clone())
-        }
+        },
         _ => None,
     }
 }
@@ -60,7 +62,7 @@ impl<'js> TransformStreamDefaultController<'js> {
                 let c = c.borrow();
                 c.readable_stream_default_controller_get_desired_size(&readable)
                     .0
-            }
+            },
             _ => None,
         }
     }
@@ -140,10 +142,35 @@ pub(super) fn transform_stream_default_controller_enqueue<'js>(
 ) -> Result<()> {
     let controller_class = get_readable_default_controller(stream_class)
         .ok_or_else(|| Exception::throw_type(&ctx, "readable controller not available"))?;
+    let was_readable = transform_stream_readable_is_readable(stream_class);
 
-    readable_stream_default_controller_enqueue_value(ctx.clone(), controller_class.clone(), chunk)?;
+    if let Err(error) = readable_stream_default_controller_enqueue_value_strict(
+        ctx.clone(),
+        controller_class.clone(),
+        chunk,
+    ) {
+        if matches!(error, rquickjs::Error::Exception) {
+            let thrown = ctx.catch();
+            let reason = stream_class
+                .borrow()
+                .readable
+                .as_ref()
+                .and_then(|readable| match &readable.borrow().state {
+                    ReadableStreamState::Errored(reason) if was_readable => Some(reason.clone()),
+                    _ => None,
+                })
+                .unwrap_or(thrown);
+            let writable = stream_class.borrow().writable.clone().unwrap();
+            WritableStream::error_stream(ctx.clone(), writable, reason.clone())?;
+            return Err(ctx.throw(reason));
+        }
+        return Err(error);
+    }
 
     // Update backpressure
+    if !transform_stream_readable_is_readable(stream_class) {
+        return Ok(());
+    }
     let has_backpressure = {
         let stream = stream_class.borrow();
         let readable_class = stream.readable.as_ref().unwrap();
@@ -155,7 +182,7 @@ pub(super) fn transform_stream_default_controller_enqueue<'js>(
 
     let current_bp = stream_class.borrow().backpressure;
     if has_backpressure != current_bp {
-        transform_stream_set_backpressure(stream_class, true)?;
+        transform_stream_set_backpressure(&ctx, stream_class, has_backpressure)?;
     }
 
     Ok(())
@@ -180,6 +207,10 @@ pub(super) fn transform_stream_error<'js>(
     stream_class: &TransformStreamClass<'js>,
     e: Value<'js>,
 ) -> Result<()> {
+    if stream_class.borrow().cancel_callback_in_progress {
+        stream_class.borrow_mut().cancel_error = Some(e.clone());
+    }
+
     let controller_class = get_readable_default_controller(stream_class)
         .ok_or_else(|| Exception::throw_type(&ctx, "readable controller not available"))?;
 
@@ -194,13 +225,13 @@ pub(super) fn transform_stream_error_writable_and_unblock_write<'js>(
 ) -> Result<()> {
     let writable = stream_class.borrow().writable.clone();
     if let Some(writable) = writable {
-        crate::writable::WritableStream::error_stream(e.ctx().clone(), writable, e)?;
+        WritableStream::error_stream(e.ctx().clone(), writable, e.clone())?;
     }
     let mut stream = stream_class.borrow_mut();
     if let Some(ref controller_class) = stream.controller {
         controller_class.borrow_mut().clear_algorithms();
     }
-    // Always resolve and clear backpressure promise to break reference cycles
+    // Wake pending writes and release the pressure promise; writes check the stored error.
     if let Some(ref bp) = stream.backpressure_change_promise {
         bp.resolve_undefined()?;
     }
@@ -210,15 +241,19 @@ pub(super) fn transform_stream_error_writable_and_unblock_write<'js>(
 }
 
 pub(super) fn transform_stream_set_backpressure<'js>(
+    ctx: &Ctx<'js>,
     stream_class: &TransformStreamClass<'js>,
     backpressure: bool,
-) -> Result<()> {
+) -> Result<Promise<'js>> {
+    let new_bp_promise = ResolveablePromise::new(ctx)?;
+    let promise = new_bp_promise.promise.clone();
     let mut stream = stream_class.borrow_mut();
     if let Some(ref bp_promise) = stream.backpressure_change_promise {
         bp_promise.resolve_undefined()?;
     }
+    stream.backpressure_change_promise = Some(new_bp_promise);
     stream.backpressure = backpressure;
-    Ok(())
+    Ok(promise)
 }
 
 pub(super) fn transform_stream_default_controller_perform_transform<'js>(
@@ -228,10 +263,17 @@ pub(super) fn transform_stream_default_controller_perform_transform<'js>(
     chunk: Value<'js>,
 ) -> Result<Promise<'js>> {
     let controller = controller_class.borrow();
-    let algorithm = controller
-        .transform_algorithm
-        .clone()
-        .expect("transform algorithm must exist");
+    let Some(algorithm) = controller.transform_algorithm.clone() else {
+        let promise_primordials = vole_core::promise::PromisePrimordials::get(&ctx)?.clone();
+        return promise_resolved_with(
+            &ctx,
+            &promise_primordials,
+            Err(Exception::throw_type(
+                &ctx,
+                "TransformStream is no longer writable",
+            )),
+        );
+    };
     drop(controller);
 
     let promise_primordials = vole_core::promise::PromisePrimordials::get(&ctx)?.clone();
@@ -245,24 +287,15 @@ pub(super) fn transform_stream_default_controller_perform_transform<'js>(
                 &promise_primordials,
                 result.map(|_| Value::new_undefined(ctx.clone())),
             )?
-        }
+        },
         TransformAlgorithm::Function { f, transformer } => {
             let result: Result<Value> =
                 f.call((This(transformer), chunk, controller_class.clone()));
             promise_resolved_with(&ctx, &promise_primordials, result)?
-        }
+        },
     };
 
-    let stream = stream_class.clone();
-    vole_core::promise::upon_promise::<Value<'js>, _>(ctx, transform_promise, move |ctx, result| {
-        match result {
-            Ok(value) => Ok(value),
-            Err(reason) => {
-                transform_stream_error(ctx.clone(), &stream, reason.clone())?;
-                Err(ctx.throw(reason))
-            }
-        }
-    })
+    Ok(transform_promise)
 }
 
 pub(super) fn perform_flush<'js>(
@@ -284,7 +317,7 @@ pub(super) fn perform_flush<'js>(
         FlushAlgorithm::Function { f, transformer } => {
             let result: Result<Value> = f.call((This(transformer), controller_class.clone()));
             promise_resolved_with(&ctx, &promise_primordials, result)
-        }
+        },
     }
 }
 
@@ -305,8 +338,21 @@ pub(super) fn perform_cancel<'js>(
     match algorithm {
         CancelAlgorithm::Noop => Ok(promise_primordials.promise_resolved_with_undefined.clone()),
         CancelAlgorithm::Function { f, transformer } => {
+            controller_class
+                .borrow()
+                .stream
+                .borrow_mut()
+                .cancel_callback_in_progress = true;
             let result: Result<Value> = f.call((This(transformer), reason));
             promise_resolved_with(&ctx, &promise_primordials, result)
-        }
+        },
     }
+}
+
+fn transform_stream_readable_is_readable<'js>(stream_class: &TransformStreamClass<'js>) -> bool {
+    stream_class
+        .borrow()
+        .readable
+        .as_ref()
+        .is_some_and(|readable| matches!(readable.borrow().state, ReadableStreamState::Readable))
 }

@@ -1,4 +1,7 @@
-use rquickjs::{Class, Result, class::OwnedBorrowMut};
+use rquickjs::{
+    Class, Result,
+    class::{OwnedBorrowMut, Trace, Tracer},
+};
 
 use crate::writable::{
     default_controller::{
@@ -28,6 +31,14 @@ impl<'js, W: WritableStreamWriter<'js>> Clone for WritableStreamClassObjects<'js
             controller: self.controller.clone(),
             writer: self.writer.clone(),
         }
+    }
+}
+
+impl<'js, W: WritableStreamWriter<'js>> Trace<'js> for WritableStreamClassObjects<'js, W> {
+    fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
+        self.stream.trace(tracer);
+        self.controller.trace(tracer);
+        self.writer.trace(tracer);
     }
 }
 

@@ -66,6 +66,10 @@ export class Server {
     this.handler = handler;
     this.port = options?.port ?? 8080;
     this.hostname = options?.hostname ?? "0.0.0.0";
+    this.shutdownTimeout = options?.shutdownTimeout ?? 5000;
+    if (!Number.isInteger(this.shutdownTimeout) || this.shutdownTimeout < 0 || this.shutdownTimeout > 4294967295) {
+      throw new RangeError("shutdownTimeout must be an integer between 0 and 4294967295 milliseconds");
+    }
     this._id = null;
     this._listening = null;
     this._closing = null;
@@ -76,7 +80,7 @@ export class Server {
     if (this._id !== null) return;
     if (this._listening !== null) return this._listening;
 
-    const listening = __std_http_serve(this.hostname, this.port, createDispatcher(this.handler))
+    const listening = __std_http_serve(this.hostname, this.port, createDispatcher(this.handler), this.shutdownTimeout)
       .then(info => {
         this._id = info._id;
         this.port = info.port;

@@ -16,6 +16,9 @@ use std::sync::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
+mod listener;
+use listener::{Connections, TrackedListener};
+
 static SERVERS: OnceLock<Mutex<HashMap<u64, ServerHandle>>> = OnceLock::new();
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -54,6 +57,7 @@ fn http_serve<'js>(
     hostname: String,
     port: u16,
     dispatcher: Function<'js>,
+    shutdown_timeout_ms: u32,
 ) -> Result<Promise<'js>> {
     let (promise, resolve, reject) = ctx.promise()?;
     let ctx_clone = ctx.clone();
@@ -95,7 +99,14 @@ fn http_serve<'js>(
                 stopped: stopped_rx,
             },
         );
-        let axum_handle = tokio::spawn(run_axum_server(listener, req_tx));
+        let (axum_shutdown_tx, axum_shutdown_rx) = oneshot::channel();
+        let mut axum_shutdown_tx = Some(axum_shutdown_tx);
+        let connections = Connections::default();
+        let listener = TrackedListener::new(listener, connections.clone());
+        let mut axum_handle = tokio::spawn(run_axum_server(listener, req_tx, axum_shutdown_rx));
+        let mut active: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'js>>> = None;
+        let mut deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        let mut forced = false;
 
         // Resolve the promise immediately with the server id.
         let result = Object::new(ctx_clone.clone()).unwrap();
@@ -106,27 +117,42 @@ fn http_serve<'js>(
         // Process incoming HTTP requests by delegating to the JS handler.
         loop {
             tokio::select! {
-                Some(req) = req_rx.recv() => {
-                    let response_tx = req.response_tx;
-                    let resp = handle_request(
-                        ctx_clone.clone(),
-                        &dispatcher,
-                        req.method,
-                        req.uri,
-                        req.headers,
-                        req.body,
-                    ).await;
-                    let _ = response_tx.send(resp);
+                Some(req) = req_rx.recv(), if active.is_none() && !forced => {
+                    let ctx = ctx_clone.clone();
+                    let dispatcher = dispatcher.clone();
+                    active = Some(Box::pin(async move {
+                        let resp = handle_request(ctx, &dispatcher, req.method, req.uri, req.headers, req.body).await;
+                        let _ = req.response_tx.send(resp);
+                    }));
                 }
-                _ = shutdown_rx.recv() => {
+                _ = async { active.as_mut().unwrap().await }, if active.is_some() => {
+                    active = None;
+                }
+                _ = shutdown_rx.recv(), if axum_shutdown_tx.is_some() => {
+                    if let Some(shutdown) = axum_shutdown_tx.take() {
+                        let _ = shutdown.send(());
+                    }
+                    deadline = Some(Box::pin(tokio::time::sleep(std::time::Duration::from_millis(shutdown_timeout_ms.into()))));
+                }
+                _ = async { deadline.as_mut().unwrap().await }, if deadline.is_some() => {
+                    deadline = None;
+                    forced = true;
+                    active = None;
+                    req_rx.close();
+                    while req_rx.try_recv().is_ok() {}
+                    connections.shutdown();
+                }
+                result = &mut axum_handle => {
+                    if let Err(error) = result {
+                        eprintln!("http server task error: {}", error);
+                    }
                     break;
                 }
-                else => break,
             }
         }
 
-        axum_handle.abort();
-        let _ = axum_handle.await;
+        // Axum has stopped accepting and joined its connection tasks. Keep the
+        // dispatcher available until then so accepted requests can still finish.
         drop(req_rx);
         drop(dispatcher);
         servers().lock().unwrap().remove(&server_id);
@@ -153,7 +179,11 @@ fn http_server_shutdown<'js>(ctx: Ctx<'js>, id: u64) -> Result<Promise<'js>> {
     Ok(promise)
 }
 
-async fn run_axum_server(listener: tokio::net::TcpListener, req_tx: mpsc::Sender<HttpRequest>) {
+async fn run_axum_server(
+    listener: TrackedListener,
+    req_tx: mpsc::Sender<HttpRequest>,
+    shutdown: oneshot::Receiver<()>,
+) {
     let root_req_tx = req_tx.clone();
     let app = Router::new()
         .route(
@@ -173,7 +203,11 @@ async fn run_axum_server(listener: tokio::net::TcpListener, req_tx: mpsc::Sender
             ),
         );
 
-    let _ = axum::serve(listener, app).await;
+    let _ = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown.await;
+        })
+        .await;
 }
 
 fn forward_axum_request(

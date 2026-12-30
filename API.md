@@ -534,6 +534,8 @@ HTTP 服务端与客户端。
 export interface ServerOptions {
   port?: number;
   hostname?: string;
+  /** 关闭时等待现有请求的最长时间（毫秒），整数，默认 5000；超时后断开剩余连接 */
+  shutdownTimeout?: number;
 }
 
 export class Server {
@@ -541,7 +543,7 @@ export class Server {
   readonly hostname: string;
   /** 启动并开始监听 */
   listen(): Promise<void>;
-  /** 优雅关闭服务器 */
+  /** 停止接收连接并等待请求；超过宽限期后强制关闭 */
   shutdown(): Promise<void>;
 }
 
@@ -550,6 +552,8 @@ export function serve(
   handler: (req: Request) => Response | Promise<Response>,
   options?: ServerOptions,
 ): Server;
+
+// 超时后停止等待未完成的处理函数；JavaScript Promise 本身不会被取消。
 
 // --- 客户端 ---
 

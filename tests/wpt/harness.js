@@ -28,13 +28,23 @@ function isExpectedFailure(name) {
   return expectedFailures.has(name) || expectedFailures.has(`${currentFile}: *`);
 }
 
-async function runWptTest(fn, providedContext) {
+export async function runWptTest(fn, providedContext) {
   const t = providedContext || makeTestContext();
+  let failed = false;
+  let failure;
   try {
-    await fn(t);
-  } finally {
-    await t.cleanup();
+    await Promise.race([Promise.resolve().then(() => fn(t)), t.stepFailure]);
+  } catch (error) {
+    failed = true;
+    failure = error;
   }
+  try {
+    await t.cleanup();
+  } catch (error) {
+    if (failed) throw new AggregateError([failure, error], "WPT test and cleanup failed");
+    throw error;
+  }
+  if (failed) throw failure;
 }
 
 function registerWptTest(name, fn, providedContext) {
@@ -57,7 +67,12 @@ function registerWptTest(name, fn, providedContext) {
 
 function makeTestContext(resolve, reject) {
   const cleanups = [];
+  let rejectStep;
+  const stepFailure = new Promise((_, reject) => { rejectStep = reject; });
+  // async_test can execute steps before the registered test starts running.
+  stepFailure.catch(() => {});
   return {
+    stepFailure,
     add_cleanup(fn) {
       cleanups.push(fn);
     },
@@ -73,17 +88,32 @@ function makeTestContext(resolve, reject) {
       return Promise.all(results);
     },
     step(fn) {
-      return fn();
+      try {
+        return fn();
+      } catch (err) {
+        rejectStep(err);
+        if (reject) reject(err);
+        throw err;
+      }
     },
     step_func(fn) {
       return (...args) => {
         try {
           return fn(...args);
         } catch (err) {
+          rejectStep(err);
           if (reject) reject(err);
           throw err;
         }
       };
+    },
+    step_timeout(fn, delay = 0, ...args) {
+      const step = this.step_func(fn);
+      const id = step_timeout((...values) => {
+        try { step(...values); } catch (_) { /* already reported to this test */ }
+      }, delay, ...args);
+      cleanups.push(() => clearTimeout(id));
+      return id;
     },
     step_func_done(fn = () => {}) {
       return (...args) => {
@@ -92,6 +122,7 @@ function makeTestContext(resolve, reject) {
           if (resolve) resolve(value);
           return value;
         } catch (err) {
+          rejectStep(err);
           if (reject) reject(err);
           throw err;
         }
@@ -100,6 +131,7 @@ function makeTestContext(resolve, reject) {
     unreached_func(message = "Reached unreachable code") {
       return () => {
         const err = new Error(message);
+        rejectStep(err);
         if (reject) reject(err);
         throw err;
       };
@@ -116,6 +148,10 @@ globalThis.setup = function setup(fn) {
   }
 };
 globalThis.done = function done() {};
+
+globalThis.step_timeout = function step_timeout(callback, delay = 0, ...args) {
+  return setTimeout(callback, delay, ...args);
+};
 
 globalThis.test = function test(fn, name) {
   const t = makeTestContext();
@@ -200,7 +236,46 @@ globalThis.assert_array_equals = function assert_array_equals(actual, expected, 
   }
 };
 
+globalThis.assert_object_equals = function assert_object_equals(actual, expected, message) {
+  const stack = [];
+  const compare = (actual, expected) => {
+    assert_true(typeof actual === "object" && actual !== null, message);
+    assert_true(typeof expected === "object" && expected !== null, message);
+    stack.push(actual);
+    for (const key in actual) {
+      assert_true(Object.prototype.hasOwnProperty.call(expected, key), message);
+      if (typeof actual[key] === "object" && actual[key] !== null) {
+        if (!stack.includes(actual[key])) compare(actual[key], expected[key]);
+      } else {
+        assert_equals(actual[key], expected[key], message);
+      }
+    }
+    for (const key in expected) {
+      assert_true(Object.prototype.hasOwnProperty.call(actual, key), message);
+    }
+    stack.pop();
+  };
+  compare(actual, expected);
+};
+
+globalThis.assert_typed_array_equals = function assert_typed_array_equals(actual, expected, message) {
+  assert_true(ArrayBuffer.isView(actual) && !(actual instanceof DataView), message);
+  assert_true(ArrayBuffer.isView(expected) && !(expected instanceof DataView), message);
+  assert_equals(Object.prototype.toString.call(actual), Object.prototype.toString.call(expected), message);
+  assert_array_equals(actual, expected, message);
+};
+
 globalThis.assert_nested_array_equals = globalThis.assert_array_equals;
+
+globalThis.assert_throws_exactly = function assert_throws_exactly(expected, callback, message) {
+  try {
+    callback();
+  } catch (actual) {
+    assert_equals(actual, expected, message);
+    return;
+  }
+  fail(`assert_throws_exactly failed${formatMessage(message)}; function did not throw`);
+};
 
 globalThis.assert_throws_js = function assert_throws_js(errorConstructor, fn, message) {
   try {
@@ -244,4 +319,16 @@ globalThis.promise_rejects_exactly = async function promise_rejects_exactly(_t, 
     return;
   }
   fail(`promise_rejects_exactly failed${formatMessage(message)}; promise resolved`);
+};
+
+globalThis.promise_rejects_dom = async function promise_rejects_dom(_t, expected, promise, message) {
+  try {
+    await promise;
+  } catch (error) {
+    assert_true(error instanceof DOMException, message);
+    if (typeof expected === "number") assert_equals(error.code, expected, message);
+    else assert_equals(error.name, expected, message);
+    return;
+  }
+  fail(`promise_rejects_dom failed${formatMessage(message)}; promise resolved`);
 };

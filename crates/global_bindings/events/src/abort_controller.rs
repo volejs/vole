@@ -57,7 +57,7 @@ fn abort_controller_abort<'js>(
             return Ok(());
         }
         sig.aborted = true;
-        sig.reason = Some(match reason.0 {
+        sig.reason = Some(match reason.0.filter(|reason| !reason.is_undefined()) {
             Some(reason) => reason,
             None => dom_exception_value(
                 &ctx,
