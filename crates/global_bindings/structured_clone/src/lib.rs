@@ -43,11 +43,13 @@ impl<'js> Primordial<'js> for CloneIntrinsics<'js> {
           const max = get(abp, 'maxByteLength'), resize = abp.resize;
           const tag = get(tap, Symbol.toStringTag), buffer = get(tap, 'buffer');
           const offset = get(tap, 'byteOffset'), length = get(tap, 'length');
+          const validateTypedArray = tap.values;
           const dvBuffer = get(dvp, 'buffer'), dvOffset = get(dvp, 'byteOffset');
           const dvLength = get(dvp, 'byteLength');
           const constructors = { Int8Array, Uint8Array, Uint8ClampedArray, Int16Array,
             Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array,
             BigInt64Array, BigUint64Array };
+          if (typeof Float16Array === 'function') constructors.Float16Array = Float16Array;
           return {
             collect: value => [...value],
             bufferInfo(value) {
@@ -58,7 +60,10 @@ impl<'js> Primordial<'js> for CloneIntrinsics<'js> {
             resizeBuffer: (value, size) => apply(resize, value, [size]),
             viewInfo(value) {
               const name = apply(tag, value, []);
-              if (name !== undefined) return [apply(buffer, value, []), apply(offset, value, []), apply(length, value, []), constructors[name]];
+              if (name !== undefined) {
+                apply(validateTypedArray, value, []);
+                return [apply(buffer, value, []), apply(offset, value, []), apply(length, value, []), constructors[name]];
+              }
               return [apply(dvBuffer, value, []), apply(dvOffset, value, []), apply(dvLength, value, []), DV];
             }
           };

@@ -162,6 +162,21 @@ flush、terminate 和队列策略；pending 回调另有原生 GC 回归。
 | `DOMException`    |  ✅  | 含标准 code 映射                                                                                                                                                                  |
 | `reportError`     |  ✅  | —                                                                                                                                                                                 |
 
+#### `structuredClone` 待补能力
+
+- **可调整 `ArrayBuffer` 的长度跟踪视图**：克隆或转移后，长度跟踪的
+  `TypedArray` / `DataView` 目前会变成固定长度视图；调整目标缓冲区大小时，
+  视图长度不会按原语义变化。当前 QuickJS / rquickjs 公开接口无法可靠区分
+  固定长度视图与长度跟踪视图。
+- **其他可转移类型**：transfer list 目前只支持 `ArrayBuffer`，尚不支持
+  `MessagePort` 和可转移 Streams 等其他类型；其适用范围需结合 vole 的运行时能力确认。
+- **其他可克隆类型及完整兼容性**：`SharedArrayBuffer` 的共享语义、
+  `Blob` / `File` 等运行时对象及其边界行为尚未完整支持和验证。
+
+等待上游 QuickJS / rquickjs 提供原生 `structuredClone` 或足够的公开接口后，
+再评估实现上述缺口，并通过针对性回归和 WPT 验证。保持直接升级上游依赖的能力，
+不为此维护本地引擎补丁，也不依赖引擎私有内存布局。
+
 ### 1.11 WebAssembly — ⚠️ 部分实现
 
 | API                                | 状态 | 说明                                          |
@@ -309,7 +324,8 @@ P5 (已完成 ✅)
 
 P6+ (远期)
   ├─ CLI fmt/lint/bundle
-  └─ --inspect 调试
+  ├─ --inspect 调试
+  └─ structuredClone 未实现能力（等待上游提供所需能力，见 1.10）
 ```
 
 ---

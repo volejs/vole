@@ -116,3 +116,27 @@ test("structuredClone uses intrinsic view information", () => {
   const copy = structuredClone({ buffer, view }, { transfer: [buffer] });
   check(copy.view instanceof Uint8Array && copy.view.buffer === copy.buffer && copy.view.byteOffset === 1, "view clone relied on overridden properties");
 });
+
+test("structuredClone rejects out-of-bounds views without detaching transfer buffers", () => {
+  for (const makeView of [
+    b => new Uint8Array(b, 4), b => new Uint8Array(b, 4, 4),
+    b => new DataView(b, 4), b => new DataView(b, 4, 4),
+  ]) {
+    const buffer = new ArrayBuffer(8, { maxByteLength: 16 });
+    const view = makeView(buffer);
+    buffer.resize(2);
+    throwsName(() => structuredClone(view, { transfer: [buffer] }), "DataCloneError");
+    check(!buffer.detached && buffer.byteLength === 2, "failed clone detached its source");
+  }
+});
+
+test("structuredClone copies Float16Array views when available", () => {
+  if (typeof Float16Array !== "function") return;
+  const buffer = new ArrayBuffer(8);
+  const view = new Float16Array(buffer, 2, 2);
+  view.set([1.5, -2]);
+  const copy = structuredClone({ buffer, view }, { transfer: [buffer] });
+  check(copy.view instanceof Float16Array && copy.view.buffer === copy.buffer, "incorrect view type or buffer");
+  check(copy.view.byteOffset === 2 && copy.view.length === 2 && copy.view[0] === 1.5 && copy.view[1] === -2,
+    "Float16Array contents or bounds changed");
+});
