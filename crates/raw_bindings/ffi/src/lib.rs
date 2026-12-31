@@ -657,3 +657,8 @@ pub fn init(ctx: &Ctx) -> Result<()> {
 pub async fn enable_async_callbacks(ctx: &rquickjs::AsyncContext) -> Result<()> {
     ctx.with(|ctx| callback::enable_async(&ctx)).await
 }
+
+/// Whether automatically dispatched FFI callbacks keep this runtime active.
+pub fn has_automatic_callbacks(ctx: &Ctx<'_>) -> bool {
+    callback::has_auto_callbacks(ctx)
+}

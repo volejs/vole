@@ -176,6 +176,45 @@ impl CallbackQueue {
         self.notify.notify_one();
     }
 
+    pub(super) async fn process_next<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        function: &Function<'js>,
+    ) -> Result<bool> {
+        loop {
+            let notified = self.notify.notified();
+            let next = self
+                .values
+                .lock()
+                .map_err(|_| Exception::throw_type(ctx, "Callback queue is unavailable"))?
+                .pop_front();
+            if let Some(values) = next {
+                let mut args = Args::new(ctx.clone(), values.len());
+                for value in values {
+                    let js_value = match value {
+                        QueuedValue::Bool(v) => Value::new_bool(ctx.clone(), v),
+                        QueuedValue::I32(v) => Value::new_int(ctx.clone(), v),
+                        QueuedValue::U32(v) => Value::new_float(ctx.clone(), v as f64),
+                        QueuedValue::I64(v) => {
+                            Value::from_big_int(BigInt::from_i64(ctx.clone(), v)?)
+                        }
+                        QueuedValue::U64(v) => {
+                            Value::from_big_int(BigInt::from_u64(ctx.clone(), v)?)
+                        }
+                        QueuedValue::F64(v) => Value::new_float(ctx.clone(), v),
+                    };
+                    args.push_arg(js_value)?;
+                }
+                let _: Value = function.call_arg(args)?;
+                return Ok(true);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            notified.await;
+        }
+    }
+
     pub(super) fn dispatch_next<'js>(
         self: Arc<Self>,
         ctx: Ctx<'js>,
@@ -198,42 +237,13 @@ impl CallbackQueue {
         let future_ctx = ctx.clone();
         Promise::wrap_future(&ctx, async move {
             let _token = token;
-            loop {
-                let notified = self.notify.notified();
-                let next = self
-                    .values
-                    .lock()
-                    .map_err(|_| {
-                        Exception::throw_type(&future_ctx, "Callback queue is unavailable")
-                    })?
-                    .pop_front();
-                if let Some(values) = next {
-                    let mut args = Args::new(future_ctx.clone(), values.len());
-                    for value in values {
-                        let js_value = match value {
-                            QueuedValue::Bool(v) => Value::new_bool(future_ctx.clone(), v),
-                            QueuedValue::I32(v) => Value::new_int(future_ctx.clone(), v),
-                            QueuedValue::U32(v) => Value::new_float(future_ctx.clone(), v as f64),
-                            QueuedValue::I64(v) => {
-                                Value::from_big_int(BigInt::from_i64(future_ctx.clone(), v)?)
-                            }
-                            QueuedValue::U64(v) => {
-                                Value::from_big_int(BigInt::from_u64(future_ctx.clone(), v)?)
-                            }
-                            QueuedValue::F64(v) => Value::new_float(future_ctx.clone(), v),
-                        };
-                        args.push_arg(js_value)?;
-                    }
-                    let _: Value = function.call_arg(args)?;
-                    return Ok::<(), rquickjs::Error>(());
-                }
-                if self.closed.load(Ordering::Acquire) {
-                    return Err(Exception::throw_type(
-                        &future_ctx,
-                        "Persistent callback is closed",
-                    ));
-                }
-                notified.await;
+            if self.process_next(&future_ctx, &function).await? {
+                Ok(())
+            } else {
+                Err(Exception::throw_type(
+                    &future_ctx,
+                    "Persistent callback is closed",
+                ))
             }
         })
     }

@@ -726,12 +726,86 @@ describe("vole:ffi", () => {
 
   test("validates thread-safe callback signatures", () => {
     assertThrows(() => persistentCallback(() => {}, { threadsafe: "false" }), TypeError);
+    assertThrows(() => persistentCallback(() => {}, { autoDispatch: "true", threadsafe: true }), TypeError);
+    assertThrows(() => persistentCallback(() => {}, { autoDispatch: true }), TypeError);
     assertThrows(() => persistentCallback(() => 1, { result: "i32", threadsafe: true }), TypeError);
     for (const type of ["pointer", "string", structType([["x", "i32"]])]) {
       assertThrows(() => persistentCallback(() => {}, { parameters: [type], result: "void", threadsafe: true }), TypeError);
     }
     const cb = persistentCallback(() => {}, {});
     try { assertThrows(() => cb.dispatchNext(), TypeError); } finally { cb.close(); }
+  });
+
+  test("automatically dispatches queued callbacks and reports exceptions", async () => {
+    const handle = open(LIB_PATH);
+    const expected = new Error("automatic callback failed");
+    const previousReport = globalThis.reportError;
+    const seen = [];
+    let resolveDone;
+    const done = new Promise(resolve => { resolveDone = resolve; });
+    let reported;
+    globalThis.reportError = error => { reported = error; };
+    const cb = persistentCallback((value, wide) => {
+      seen.push([value, wide]);
+      if (value === 1) throw expected;
+      resolveDone();
+    }, { parameters: ["i32", "u64"], result: "void", threadsafe: true, autoDispatch: true });
+    let timer;
+    try {
+      assertThrows(() => cb.dispatchNext(), TypeError);
+      call(handle, "invoke_queued_callback", [cb, 1, 2n], { parameters: ["pointer", "i32", "u64"], result: "void" });
+      call(handle, "invoke_queued_callback", [cb, 2, 3n], { parameters: ["pointer", "i32", "u64"], result: "void" });
+      const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("automatic callback did not run")), 1000); });
+      await Promise.race([done, timeout]);
+      assertEqual(reported, expected);
+      assertEqual(seen.length, 2);
+      assertEqual(seen[0][0], 1);
+      assertEqual(seen[1][1], 3n);
+      assertEqual(cb.pending, 0);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      cb.close(); close(handle); globalThis.reportError = previousReport;
+    }
+  });
+
+  if (platform !== "windows") test("automatically dispatches from a delayed native thread", async () => {
+    const handle = open(LIB_PATH);
+    let resolveDone;
+    const done = new Promise(resolve => { resolveDone = resolve; });
+    const cb = persistentCallback((value, wide) => resolveDone([value, wide]), {
+      parameters: ["i32", "u64"], result: "void", threadsafe: true, autoDispatch: true,
+    });
+    let running = false;
+    let timer;
+    try {
+      assertEqual(call(handle, "start_delayed_async_callback", [cb], { parameters: ["pointer"], result: "i32" }), 0);
+      running = true;
+      const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("automatic callback did not wake")), 1000); });
+      const [value, wide] = await Promise.race([done, timeout]);
+      assertEqual(value, 0);
+      assertEqual(wide, 9007199254740993n);
+      assertEqual(call(handle, "join_async_callback", [], { result: "i32" }), 0);
+      running = false;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (running) call(handle, "join_async_callback", [], { result: "i32" });
+      cb.close(); close(handle);
+    }
+  });
+
+  test("closing automatic callbacks discards undelivered notifications", async () => {
+    const handle = open(LIB_PATH);
+    let seen = 0;
+    const cb = persistentCallback(() => { seen++; }, {
+      parameters: ["i32", "u64"], result: "void", threadsafe: true, autoDispatch: true,
+    });
+    try {
+      call(handle, "invoke_queued_callback", [cb, 1, 2n], { parameters: ["pointer", "i32", "u64"], result: "void" });
+      cb.close();
+      await new Promise(resolve => setTimeout(resolve, 10));
+      assertEqual(seen, 0);
+      assertThrows(() => cb.dispatchNext(), TypeError);
+    } finally { cb.close(); close(handle); }
   });
 
   test("protects buffers and managed memory during callbacks", () => withLibrary(handle => {

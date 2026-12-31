@@ -88,8 +88,10 @@ impl Vm {
             })
             .await
             .map_err(|e| VmError::ExecutionError(e.to_string()))?;
+        self.drain_ffi_callbacks().await?;
         self.drain_managed_until(Duration::from_millis(30_000))
             .await?;
+        self.drain_ffi_callbacks().await?;
         Ok(output)
     }
 
@@ -134,8 +136,10 @@ impl Vm {
             })
             .await
             .map_err(|e| VmError::ExecutionError(e.to_string()))?;
+        self.drain_ffi_callbacks().await?;
         self.drain_managed_until(Duration::from_millis(30_000))
             .await?;
+        self.drain_ffi_callbacks().await?;
         Ok(output)
     }
 
@@ -203,6 +207,40 @@ impl Vm {
 
     pub async fn idle(&self) {
         self.runtime.idle().await;
+    }
+
+    async fn drain_ffi_callbacks(&self) -> Result<(), VmError> {
+        let mut had_automatic_callback = false;
+        let mut closed_at = None;
+        let driver = self.runtime.drive();
+        tokio::pin!(driver);
+        loop {
+            let active = self
+                .ctx
+                .with(|ctx| vole_raw_ffi::has_automatic_callbacks(&ctx))
+                .await;
+            if active {
+                had_automatic_callback = true;
+                closed_at = None;
+            } else if !had_automatic_callback
+                || (self.until_registry.is_idle() && vole_global_timers::is_idle())
+            {
+                return Ok(());
+            } else if closed_at
+                .get_or_insert_with(tokio::time::Instant::now)
+                .elapsed()
+                >= Duration::from_millis(30_000)
+            {
+                if !self.until_registry.is_idle() {
+                    return Err(wait_until_error(WaitUntilError::Timeout));
+                }
+                return Ok(());
+            }
+            tokio::select! {
+                _ = &mut driver => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {},
+            }
+        }
     }
 
     pub fn managed_until_pending_count(&self) -> usize {
@@ -283,8 +321,10 @@ impl Vm {
             })
             .await
             .map_err(|e| VmError::ExecutionError(e.to_string()))?;
+        self.drain_ffi_callbacks().await?;
         self.drain_managed_until(Duration::from_millis(60_000))
             .await?;
+        self.drain_ffi_callbacks().await?;
         Ok(output)
     }
 }
@@ -295,6 +335,73 @@ fn wait_until_error(err: WaitUntilError) -> VmError {
         WaitUntilError::Timeout => {
             VmError::LifecycleError("WaitUntil registry drain timed out".into())
         }
+    }
+}
+
+#[cfg(test)]
+mod ffi_auto_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn automatic_ffi_callback_keeps_entrypoint_alive_until_closed() {
+        let vm = Vm::new().await.unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "vole-ffi-auto-{}-{}.mjs",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            r#"
+            import { persistentCallback } from 'vole:ffi';
+            globalThis.received = 0;
+            globalThis.timerDone = false;
+            const cb = persistentCallback(value => {
+                globalThis.received = value;
+                setTimeout(() => { globalThis.timerDone = true; }, 10);
+                cb.close();
+            }, { parameters: ['i32'], result: 'void', threadsafe: true, autoDispatch: true });
+            globalThis.callbackAddress = cb.pointer;
+        "#,
+        )
+        .unwrap();
+        let producer = async {
+            let code = loop {
+                let value = vm
+                    .ctx
+                    .with(|ctx| {
+                        ctx.globals()
+                            .get::<_, Option<rquickjs::BigInt>>("callbackAddress")
+                            .unwrap()
+                            .map(|value| value.to_i64().unwrap() as usize)
+                    })
+                    .await;
+                if let Some(code) = value {
+                    break code;
+                }
+                tokio::task::yield_now().await;
+            };
+            std::thread::spawn(move || {
+                let callback: unsafe extern "C" fn(i32) = unsafe { std::mem::transmute(code) };
+                unsafe { callback(42) };
+            })
+            .join()
+            .unwrap();
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(vm.eval_file(&path), producer);
+            result
+        })
+        .await;
+        let _ = std::fs::remove_file(&path);
+        outcome
+            .expect("automatic callback kept the VM alive after close")
+            .unwrap();
+        assert_eq!(vm.get_global::<i32>("received").await.unwrap(), 42);
+        assert!(vm.get_global::<bool>("timerDone").await.unwrap());
     }
 }
 

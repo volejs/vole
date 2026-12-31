@@ -226,7 +226,7 @@ flush、terminate 和队列策略；pending 回调另有原生 GC 回归。
 | `vole:tcp`           |  ✅  |  —   | `connect()` / `listen()` / `Server` — 用 tokio::net::TcpStream/TcpListener |
 | `vole:udp`           |  ✅  |  —   | `createSocket()` — 用 tokio::net::UdpSocket                                |
 | `vole:socket` (Unix) |  ✅  |  —   | Unix domain socket — 用 tokio::net::UnixStream（Unix only）                |
-| `vole:ffi`           |  ✅  |  —   | 动态库及 C ABI 调用；支持指针、结构体、持久回调及显式消费的跨线程通知 |
+| `vole:ffi`           |  ✅  |  —   | 动态库及 C ABI 调用；支持指针、结构体、持久回调及跨线程通知（手动或自动投递） |
 
 ### 2.3 已注册但未绑定底层函数的模块
 
@@ -290,7 +290,7 @@ flush、terminate 和队列策略；pending 回调另有原生 GC 回归。
 ```
 P1 (当前冲刺)
   ├─ 继续扩展外部测试集（Node/Deno/Bun 通用用例）
-  └─ vole:ffi 高级能力（跨线程回调自动投递 / 同步返回值；显式异步消费的跨线程通知已实现）
+  └─ vole:ffi 高级能力（跨线程回调同步返回值；异步通知的手动和自动投递已实现）
 
 P2 (下一冲刺)
   ├─ 包系统增强（独立全局缓存、私有 registry）

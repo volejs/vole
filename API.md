@@ -691,6 +691,12 @@ export class UnixSocket {
   处理。`close()` 会丢弃未处理的队列并使等待中的 Promise 拒绝。调用者必须在关闭前
   停止并等待所有原生线程不再使用回调地址；不支持带同步返回值的跨线程回调，也不能
   在 POSIX 信号处理程序中调用。
+- 在线程安全模式下设置 `autoDispatch: true` 后，队列由运行时自动消费，无需调用
+  `dispatchNext()`；此时调用 `dispatchNext()` 会抛出 `TypeError`。回调异常通过
+  `reportError()` 上报，随后继续处理队列；回调返回的 Promise 不会被等待。
+  自动投递的回调会使入口执行保持运行，直到调用 `close()`；如不再需要，必须先让
+  所有原生线程停止使用回调地址，再关闭回调。未关闭的回调可能使程序持续运行。
+  嵌入式宿主仍需持续驱动其 `AsyncRuntime`，以便收到事件。
 
 ```typescript
 export interface FunctionDef {
@@ -751,6 +757,7 @@ export function persistentCallback(fn: (...args: any[]) => unknown, def: {
   parameters?: ThreadsafeCallbackType[];
   result?: "void";
   threadsafe: true;
+  autoDispatch?: boolean;
 }): ThreadsafeCallback;
 export function persistentCallback(fn: (...args: any[]) => unknown, def?: {
   parameters?: Exclude<CallbackType, "void">[];

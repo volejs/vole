@@ -53,6 +53,17 @@ pub(super) fn enable_async(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn has_auto_callbacks(ctx: &Ctx<'_>) -> bool {
+    ctx.userdata::<PersistentRegistry>()
+        .is_some_and(|registry| {
+            registry.callbacks.borrow().values().any(|callback| {
+                callback
+                    .try_borrow()
+                    .map_or(true, |callback| callback.auto_dispatch)
+            })
+        })
+}
+
 pub(super) struct PersistentCalls<'js> {
     callbacks: Vec<Class<'js, PersistentCallback<'js>>>,
     active_calls: Rc<Cell<usize>>,
@@ -224,6 +235,7 @@ pub(super) fn define<'js>(
 pub(super) struct PersistentCallback<'js> {
     active: Option<ActiveCallback<'js>>,
     active_calls: Rc<Cell<usize>>,
+    auto_dispatch: bool,
 }
 
 impl<'js> Trace<'js> for PersistentCallback<'js> {
@@ -255,6 +267,12 @@ impl<'js> PersistentCallback<'js> {
 
     #[qjs(rename = "dispatchNext")]
     fn dispatch_next(&self, ctx: Ctx<'js>) -> Result<rquickjs::Promise<'js>> {
+        if self.auto_dispatch {
+            return Err(Exception::throw_type(
+                &ctx,
+                "Automatic callback dispatch is enabled",
+            ));
+        }
         let active = self
             .active
             .as_ref()
@@ -318,7 +336,14 @@ pub(super) fn persistent<'js>(
     parameters: Vec<Value<'js>>,
     result: Value<'js>,
     threadsafe: bool,
+    auto_dispatch: bool,
 ) -> Result<Class<'js, PersistentCallback<'js>>> {
+    if auto_dispatch && !threadsafe {
+        return Err(Exception::throw_type(
+            &ctx,
+            "Automatic dispatch requires a thread-safe callback",
+        ));
+    }
     init(&ctx)?;
     let registry = ctx
         .userdata::<PersistentRegistry>()
@@ -357,6 +382,7 @@ pub(super) fn persistent<'js>(
         PersistentCallback {
             active: Some(active),
             active_calls,
+            auto_dispatch,
         },
     )?;
     let registry = ctx
@@ -366,6 +392,46 @@ pub(super) fn persistent<'js>(
         .callbacks
         .borrow_mut()
         .insert(code, callback.clone());
+    drop(registry);
+    if auto_dispatch {
+        let callback_ref = callback.try_borrow()?;
+        let active = callback_ref
+            .active
+            .as_ref()
+            .expect("new callback is active");
+        let queue = active
+            .data
+            .queue
+            .as_ref()
+            .expect("automatic callback has a queue")
+            .clone();
+        let function = active.data.function.clone();
+        let task_ctx = ctx.clone();
+        drop(callback_ref);
+        ctx.spawn(async move {
+            loop {
+                match queue.process_next(&task_ctx, &function).await {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => {
+                        if !matches!(error, rquickjs::Error::Exception) {
+                            Exception::throw_type(
+                                &task_ctx,
+                                &format!("FFI callback failed: {error}"),
+                            );
+                        }
+                        let value = task_ctx.catch();
+                        if let Ok(report) = task_ctx.globals().get::<_, Function>("reportError") {
+                            if report.call::<_, ()>((value,)).is_err() {
+                                let _ = task_ctx.catch();
+                            }
+                        }
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+    }
     Ok(callback)
 }
 
@@ -717,7 +783,7 @@ mod tests {
             let function: Function = ctx.eval("() => globalThis.callbackCycle").unwrap();
             let result =
                 Value::from_string(rquickjs::String::from_str(ctx.clone(), "void").unwrap());
-            let callback = persistent(ctx.clone(), function, vec![], result, false).unwrap();
+            let callback = persistent(ctx.clone(), function, vec![], result, false, false).unwrap();
             ctx.globals()
                 .set("callbackCycle", callback.clone())
                 .unwrap();
@@ -748,7 +814,7 @@ mod tests {
             let function: Function = ctx.eval("() => 17").unwrap();
             let result =
                 Value::from_string(rquickjs::String::from_str(ctx.clone(), "i32").unwrap());
-            let callback = persistent(ctx.clone(), function, vec![], result, false).unwrap();
+            let callback = persistent(ctx.clone(), function, vec![], result, false, false).unwrap();
             let code = callback.try_borrow().unwrap().code(&ctx).unwrap();
             // The closure remains rooted in this runtime's userdata.
             let invoke: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(code) };
@@ -789,7 +855,7 @@ mod tests {
             let function: Function = ctx.eval("() => {}").unwrap();
             let result =
                 Value::from_string(rquickjs::String::from_str(ctx.clone(), "void").unwrap());
-            assert!(persistent(ctx.clone(), function, vec![], result, true).is_err());
+            assert!(persistent(ctx.clone(), function, vec![], result, true, false).is_err());
             let _ = ctx.catch();
         });
     }
@@ -804,7 +870,8 @@ mod tests {
                 let function: Function = ctx.eval("() => globalThis.callbackCycle").unwrap();
                 let result =
                     Value::from_string(rquickjs::String::from_str(ctx.clone(), "void").unwrap());
-                let callback = persistent(ctx.clone(), function, vec![], result, true).unwrap();
+                let callback =
+                    persistent(ctx.clone(), function, vec![], result, true, false).unwrap();
                 ctx.globals()
                     .set("callbackCycle", callback.clone())
                     .unwrap();
@@ -818,6 +885,27 @@ mod tests {
             })
             .await;
         // Poll once so the dispatch is actually parked on the native queue.
+        let _ = runtime.execute_pending_job().await.unwrap();
+        drop(context);
+        drop(runtime);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn runtime_teardown_cancels_automatic_dispatch() {
+        let runtime = rquickjs::AsyncRuntime::new().unwrap();
+        let context = rquickjs::AsyncContext::full(&runtime).await.unwrap();
+        context
+            .with(|ctx| {
+                enable_async(&ctx).unwrap();
+                let function: Function = ctx.eval("() => globalThis.callbackCycle").unwrap();
+                let result =
+                    Value::from_string(rquickjs::String::from_str(ctx.clone(), "void").unwrap());
+                let callback =
+                    persistent(ctx.clone(), function, vec![], result, true, true).unwrap();
+                ctx.globals().set("callbackCycle", callback).unwrap();
+                ctx.run_gc();
+            })
+            .await;
         let _ = runtime.execute_pending_job().await.unwrap();
         drop(context);
         drop(runtime);
@@ -839,7 +927,8 @@ mod tests {
                 let result =
                     Value::from_string(rquickjs::String::from_str(ctx.clone(), "void").unwrap());
                 let callback =
-                    persistent(ctx.clone(), function, vec![parameter], result, true).unwrap();
+                    persistent(ctx.clone(), function, vec![parameter], result, true, false)
+                        .unwrap();
                 let code = callback.try_borrow().unwrap().code(&ctx).unwrap() as usize;
                 code
             })

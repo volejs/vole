@@ -7,7 +7,7 @@ edition = "2024"
 rquickjs = { workspace = true, features = ["futures", "loader", "macro"] }
 libffi = { workspace = true, features = ["system"] }
 libloading = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

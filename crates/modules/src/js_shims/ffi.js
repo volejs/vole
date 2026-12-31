@@ -20,8 +20,11 @@ export function callback(fn, options) {
 
 export function persistentCallback(fn, options) {
   const threadsafe = options == null ? undefined : options.threadsafe;
+  const autoDispatch = options == null ? undefined : options.autoDispatch;
   if (threadsafe !== undefined && typeof threadsafe !== "boolean") throw new TypeError("threadsafe must be a boolean");
-  return __ffi_persistent_callback(fn, (options && options.parameters) || [], (options && options.result) || "void", threadsafe === true);
+  if (autoDispatch !== undefined && typeof autoDispatch !== "boolean") throw new TypeError("autoDispatch must be a boolean");
+  if (autoDispatch && !threadsafe) throw new TypeError("autoDispatch requires threadsafe: true");
+  return __ffi_persistent_callback(fn, (options && options.parameters) || [], (options && options.result) || "void", threadsafe === true, autoDispatch === true);
 }
 
 export function open(path) {
