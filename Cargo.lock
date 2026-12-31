@@ -1578,9 +1578,9 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 
 [[package]]
 name = "libffi"
-version = "4.1.2"
+version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0feebbe0ccd382a2790f78d380540500d7b78ed7a3498b68fcfbc1593749a94"
+checksum = "35c640a983039b35eb10c3123f10c3747f644118421102bb7eedf7366e941034"
 dependencies = [
  "libc",
  "libffi-sys",
@@ -1588,9 +1588,9 @@ dependencies = [
 
 [[package]]
 name = "libffi-sys"
-version = "3.3.3"
+version = "4.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90c6c6e17136d4bc439d43a2f3c6ccf0731cccc016d897473a29791d3c2160c3"
+checksum = "319a4103987f73e2c7416271ccd709713b59725e32e4c5fef6acdfa3a4bc733c"
 dependencies = [
  "cc",
 ]
@@ -4108,6 +4108,7 @@ dependencies = [
  "libffi",
  "libloading",
  "rquickjs",
+ "tokio",
 ]
 
 [[package]]

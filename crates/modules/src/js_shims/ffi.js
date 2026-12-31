@@ -1,4 +1,4 @@
-import { __ffi_open, __ffi_close, __ffi_call, __ffi_alloc, __ffi_unsafe_view } from "vole:raw:ffi";
+import { __ffi_open, __ffi_close, __ffi_call, __ffi_alloc, __ffi_unsafe_view, __ffi_struct_type, __ffi_callback, __ffi_persistent_callback } from "vole:raw:ffi";
 
 const handles = new Map();
 
@@ -8,6 +8,20 @@ export function alloc(size) {
 
 export function unsafeView(address, size) {
   return __ffi_unsafe_view(address, size);
+}
+
+export function structType(fields) {
+  return __ffi_struct_type(fields);
+}
+
+export function callback(fn, options) {
+  return __ffi_callback(fn, (options && options.parameters) || [], (options && options.result) || "void");
+}
+
+export function persistentCallback(fn, options) {
+  const threadsafe = options == null ? undefined : options.threadsafe;
+  if (threadsafe !== undefined && typeof threadsafe !== "boolean") throw new TypeError("threadsafe must be a boolean");
+  return __ffi_persistent_callback(fn, (options && options.parameters) || [], (options && options.result) || "void", threadsafe === true);
 }
 
 export function open(path) {
@@ -39,4 +53,4 @@ export function define(handle, symbol, options) {
   };
 }
 
-export default { alloc, unsafeView, open, close, call, define };
+export default { alloc, unsafeView, structType, callback, persistentCallback, open, close, call, define };

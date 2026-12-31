@@ -625,12 +625,15 @@ export class UnixSocket {
   接受不含 NUL 的字符串，返回字符串或 `null`。
 - `pointer` 参数接受 `null` / `undefined`、非负安全整数或 `bigint` 地址，
   以及 `alloc()` 返回的 `Pointer`、`unsafeView()` 返回的 `UnsafePointer`、
-  `ArrayBuffer` 或 TypedArray；返回地址使用
+  `callback()` 或 `persistentCallback()` 返回的回调、`ArrayBuffer` 或 TypedArray；返回地址使用
   `bigint`，空指针返回 `null`。
   暂不接受不可变 `ArrayBuffer`、`SharedArrayBuffer`、它们的视图或 `DataView`。
 - 传入的字符串和缓冲区地址只在同步调用期间有效；原生代码对缓冲区的写入
   可被 JavaScript 观察到。原生函数不得保留这些地址供调用结束后使用，也不得
-  在调用中重入 JavaScript 来分离或调整缓冲区。裸地址和函数签名的有效性由调用者负责。
+  在调用中重入 JavaScript 来分离或调整缓冲区。含回调的调用及其嵌套 FFI 调用
+  不能传入 JavaScript 缓冲区。只要当前运行时存在未关闭的持久回调，所有 FFI 调用及其
+  嵌套调用均不能传入 JavaScript 缓冲区，因为原生代码可能调用此前保存的回调地址；
+  裸地址和函数签名的有效性由调用者负责。
 - 参数数量必须与 `parameters` 一致，`void` 仅可用作返回类型；类型不匹配抛出
   `TypeError`。FFI 测试会根据平台使用 C 编译器从 `tests/fixtures/ffi_test.c` 构建动态库。
 - `alloc(size)` 分配以零初始化的受管理内存，基地址按 16 字节对齐；数值读写
@@ -649,6 +652,45 @@ export class UnixSocket {
   崩溃或未定义行为。`close()` 只关闭视图，不释放外部内存；应在原生内存释放前
   关闭所有相关视图。读写使用主机字节序，支持非对齐偏移；传给 C 的地址仍需满足
   相应 C 类型的对齐要求。内存映射设备和 volatile 内存不支持。
+- `structType(fields)` 使用当前平台的默认 C ABI 计算普通结构体布局，支持嵌套结构体。
+  字段必须有唯一的非空名称，不能为 `void`；最多 256 个字段、嵌套 32 层，展开后
+  最多 4096 个类型节点。结构体对齐超过 16 字节时不支持。联合体、位域、数组字段、
+  非默认打包或对齐方式及可变参数函数暂不支持。
+- 结构体参数必须是长度至少为结构体大小的 `Pointer` 或 `UnsafePointer`；调用时会
+  复制其字节并按值传入，原生函数对参数副本的修改不会改变原内存。结构体返回值是新的
+  受管理 `Pointer`，可通过字段偏移访问，并应在使用后调用 `free()`。指针字段中地址的
+  有效性及所指内存的生命周期由调用者负责；从 C 接收的结构体只复制字段，填充字节置零。
+- `callback(fn, def)` 创建同步回调描述符，可作为 `pointer` 参数传入 `call` 或
+  `define` 绑定的函数。参数支持标量、`pointer`、`string` / `cstring` 和普通结构体，
+  返回值还支持 `void`。`pointer` 参数转换为 `bigint` 或 `null`，返回地址必须是
+  `bigint`、非负安全整数或 `null` / `undefined`。最多 64 个参数。
+  字符串参数必须为有效的 NUL 结尾 C 字符串或空指针，JS 收到字符串或 `null`；
+  返回字符串不能含 NUL，也可返回 `null`。返回的 C 字符串一直有效到所属原生调用
+  返回，原生代码不得释放或在之后使用该地址。
+  结构体参数会复制为新的受管理 `Pointer`，JS 应在用完后释放；结构体返回值必须是
+  大小足够的 `Pointer` 或 `UnsafePointer`，其字段会复制给 C，所有权不变。
+  回调必须由当前原生调用的同一线程同步调用；不得在调用返回后保存或使用回调地址，
+  也不得让异步任务继续使用它。其他线程调用时不会执行 JS，回调返回零值，原生调用
+  返回后抛出 `TypeError`；调用方必须确保所有线程已停止使用回调地址。
+  JS 抛错或返回类型不匹配时，回调向 C 返回零值，原生调用结束后重新抛出异常；
+  已发生的原生副作用不会撤销。回调不等待 Promise，`void` 回调的返回值被忽略。
+- `persistentCallback(fn, def)` 使用相同的签名创建持久回调，可跨多次原生调用保存
+  和使用。其 `pointer` 是 `bigint` 函数地址，也可直接把回调对象作为 `pointer` 参数。
+  运行时会保持回调存活，最多同时注册 256 个；使用完后调用 `close()`，可重复关闭。
+  原生代码必须先注销该地址并停止所有使用，再关闭回调或销毁运行时；关闭后的地址不可
+  再使用。为了防止释放仍在使用的代码，FFI 调用期间不能关闭任何持久回调。
+  默认持久回调仅在注册线程、所属运行时的同步 FFI 调用期间执行；其他线程或调用范围外
+  的调用不进入 JS，向原生代码返回零值，并在当前或下次 FFI 调用抛出 `TypeError`。
+  回调异常在触发它的 FFI 调用返回后抛出。
+- `persistentCallback(fn, { ..., threadsafe: true })` 创建跨线程通知回调。它要求运行在
+  异步 VM，返回类型必须为 `void`，参数仅支持 `bool`、整数和浮点类型。原生线程只复制
+  参数并入队，不执行 JS；同线程调用也采用入队方式。JS 使用 `await cb.dispatchNext()`
+  取出一条并执行 `fn`，执行异常会使 Promise 拒绝；不会自动消费队列或等待 `fn` 返回的
+  Promise。同一回调最多有一个等待中的 `dispatchNext()`。`pending` 是排队数量，
+  `dropped` 是因队列已满或分配失败而丢弃的调用数；队列最多容纳 1024 条，按入队顺序
+  处理。`close()` 会丢弃未处理的队列并使等待中的 Promise 拒绝。调用者必须在关闭前
+  停止并等待所有原生线程不再使用回调地址；不支持带同步返回值的跨线程回调，也不能
+  在 POSIX 信号处理程序中调用。
 
 ```typescript
 export interface FunctionDef {
@@ -658,7 +700,8 @@ export interface FunctionDef {
   result: FfiType;
 }
 
-export type FfiType =
+export type FfiType = StructType | ScalarFfiType;
+export type ScalarFfiType =
   | "void"
   | "bool"
   | "i8"
@@ -676,6 +719,44 @@ export type FfiType =
   | "pointer"
   | "string"
   | "cstring";
+
+export interface StructType {
+  readonly size: number;
+  readonly alignment: number;
+  offsetOf(name: string): number;
+}
+
+/** 定义使用当前平台默认 C ABI 的结构体类型 */
+export function structType(fields: Array<[string, Exclude<FfiType, "void">]>): StructType;
+
+/** 同步回调描述符，只能在所在原生调用期间使用 */
+export interface Callback { readonly __ffiCallbackBrand: unique symbol; }
+export type CallbackType = FfiType;
+export function callback(fn: (...args: any[]) => unknown, def?: {
+  parameters?: Exclude<CallbackType, "void">[];
+  result?: CallbackType;
+}): Callback;
+
+export interface PersistentCallback {
+  readonly pointer: bigint;
+  close(): void;
+}
+export interface ThreadsafeCallback extends PersistentCallback {
+  readonly pending: number;
+  readonly dropped: number;
+  dispatchNext(): Promise<void>;
+}
+export type ThreadsafeCallbackType = Exclude<ScalarFfiType, "void" | "pointer" | "string" | "cstring">;
+export function persistentCallback(fn: (...args: any[]) => unknown, def: {
+  parameters?: ThreadsafeCallbackType[];
+  result?: "void";
+  threadsafe: true;
+}): ThreadsafeCallback;
+export function persistentCallback(fn: (...args: any[]) => unknown, def?: {
+  parameters?: Exclude<CallbackType, "void">[];
+  result?: CallbackType;
+  threadsafe?: false;
+}): PersistentCallback;
 
 export interface MemoryView {
   readonly byteLength: number;
@@ -737,7 +818,7 @@ export function define(
 示例：
 
 ```js
-import { alloc, open, close, call, define } from "vole:ffi";
+import { alloc, callback, open, close, call, define } from "vole:ffi";
 
 const lib = open("./libexample.dylib");
 
@@ -760,6 +841,12 @@ const len = call(lib, "strlen", ["hello"], {
   result: "u32",
 });
 console.log(len); // 5
+
+// C: int32_t apply(int32_t (*fn)(int32_t), int32_t value);
+const double = callback(value => value * 2, { parameters: ["i32"], result: "i32" });
+console.log(call(lib, "apply", [double, 21], {
+  parameters: ["pointer", "i32"], result: "i32",
+})); // 42
 
 close(lib);
 ```

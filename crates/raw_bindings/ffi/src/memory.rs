@@ -47,6 +47,10 @@ enum Storage {
 }
 
 impl Allocation {
+    pub(super) fn len(&self) -> usize {
+        self.length
+    }
+
     fn as_ptr(&self) -> *const u8 {
         match &self.storage {
             Storage::Owned(bytes) => bytes.as_ptr().cast::<u8>(),
@@ -125,6 +129,23 @@ pub(super) fn alloc<'js>(ctx: Ctx<'js>, size: Value<'js>) -> Result<Class<'js, P
             }))),
         },
     )
+}
+
+// The source must contain valid initialized fields for the provided C layout.
+pub(super) unsafe fn from_struct<'js>(
+    ctx: &Ctx<'js>,
+    spec: &super::structure::StructSpec,
+    source: *const u8,
+) -> Result<Value<'js>> {
+    let pointer = alloc(ctx.clone(), Value::new_float(ctx.clone(), spec.size as f64))?;
+    let owner = pointer.try_borrow()?.owner.clone();
+    {
+        let mut guard = lock(ctx, &owner)?;
+        let allocation = guard.as_mut().expect("new pointer is allocated");
+        // The newly allocated destination is distinct and initially zeroed.
+        unsafe { spec.copy_fields(source, allocation.as_mut_ptr()) };
+    }
+    Ok(pointer.into_value())
 }
 
 pub(super) fn unsafe_view<'js>(

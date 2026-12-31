@@ -44,6 +44,8 @@ pub async fn init(ctx: &AsyncContext) -> Result<(), rquickjs::Error> {
     })
     .await?;
 
+    vole_raw_ffi::enable_async_callbacks(ctx).await?;
+
     init_async(ctx).await?;
 
     vole_global_timers::init_registry();

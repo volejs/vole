@@ -6,7 +6,10 @@ use rquickjs::{
     qjs,
 };
 
+mod callback;
+mod callback_queue;
 mod memory;
+mod structure;
 use std::{
     collections::HashMap,
     ffi::{CStr, CString, c_char, c_void},
@@ -32,7 +35,7 @@ fn next_handle() -> u64 {
     handle
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum NativeType {
     Void,
     Bool,
@@ -50,11 +53,19 @@ enum NativeType {
     Isize,
     Pointer,
     String,
+    Struct(Arc<structure::StructSpec>),
 }
 
 impl NativeType {
-    fn parse(ctx: &Ctx<'_>, name: &str) -> Result<Self> {
-        Ok(match name {
+    fn parse<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Self> {
+        if let Ok(ty) = Class::<structure::StructType>::from_value(value) {
+            return Ok(Self::Struct(ty.try_borrow()?.spec.clone()));
+        }
+        let name = value
+            .as_string()
+            .ok_or_else(|| Exception::throw_type(ctx, "FFI type must be a string or StructType"))?
+            .to_string()?;
+        Ok(match name.as_str() {
             "void" => Self::Void,
             "bool" => Self::Bool,
             "i8" => Self::I8,
@@ -80,7 +91,7 @@ impl NativeType {
         })
     }
 
-    fn ffi_type(self) -> FfiType {
+    fn ffi_type(&self) -> FfiType {
         match self {
             Self::Void => FfiType::void(),
             Self::Bool | Self::U8 => FfiType::u8(),
@@ -96,6 +107,7 @@ impl NativeType {
             Self::Usize => FfiType::usize(),
             Self::Isize => FfiType::isize(),
             Self::Pointer | Self::String => FfiType::pointer(),
+            Self::Struct(spec) => spec.ffi_type(),
         }
     }
 }
@@ -120,6 +132,14 @@ enum Argument<'js> {
         ptr: *mut c_void,
         owner: memory::AllocationOwner,
     },
+    Callback {
+        ptr: *mut c_void,
+        callback: Class<'js, callback::Callback<'js>>,
+    },
+    Struct {
+        owner: memory::AllocationOwner,
+        bytes: structure::StructBytes,
+    },
     String {
         ptr: *const c_char,
         _value: CString,
@@ -132,7 +152,7 @@ enum Argument<'js> {
 }
 
 impl Argument<'_> {
-    fn as_ffi_arg(&self) -> Arg {
+    fn as_ffi_arg(&self) -> Arg<'_> {
         match self {
             Self::I8(v) => Arg::new(v),
             Self::I16(v) => Arg::new(v),
@@ -148,6 +168,8 @@ impl Argument<'_> {
             Self::Isize(v) => Arg::new(v),
             Self::Pointer(v) => Arg::new(v),
             Self::MemoryView { ptr, .. } => Arg::new(ptr),
+            Self::Callback { ptr, .. } => Arg::new(ptr),
+            Self::Struct { bytes, .. } => bytes.as_arg(),
             Self::String { ptr, .. } => Arg::new(ptr),
             Self::Buffer { ptr, .. } => Arg::new(ptr),
         }
@@ -180,7 +202,7 @@ fn integer<'js>(ctx: &Ctx<'js>, value: &Value<'js>, min: i128, max: i128) -> Res
     Ok(number)
 }
 
-fn argument<'js>(ctx: &Ctx<'js>, value: Value<'js>, ty: NativeType) -> Result<Argument<'js>> {
+fn argument<'js>(ctx: &Ctx<'js>, value: Value<'js>, ty: &NativeType) -> Result<Argument<'js>> {
     macro_rules! int_arg {
         ($variant:ident, $ty:ty) => {
             Argument::$variant(integer(ctx, &value, <$ty>::MIN as i128, <$ty>::MAX as i128)? as $ty)
@@ -237,6 +259,13 @@ fn argument<'js>(ctx: &Ctx<'js>, value: Value<'js>, ty: NativeType) -> Result<Ar
         NativeType::Pointer => {
             if value.is_null() || value.is_undefined() {
                 Argument::Pointer(ptr::null_mut())
+            } else if let Ok(callback) = Class::<callback::PersistentCallback>::from_value(&value) {
+                Argument::Pointer(callback.try_borrow()?.code(ctx)?)
+            } else if let Ok(callback) = Class::<callback::Callback>::from_value(&value) {
+                Argument::Callback {
+                    ptr: ptr::null_mut(),
+                    callback,
+                }
             } else if let Ok(pointer) = Class::<memory::Pointer>::from_value(&value) {
                 let owner = pointer.try_borrow()?.owner.clone();
                 Argument::MemoryView {
@@ -261,6 +290,22 @@ fn argument<'js>(ctx: &Ctx<'js>, value: Value<'js>, ty: NativeType) -> Result<Ar
             } else {
                 let address = integer(ctx, &value, 0, usize::MAX as i128)? as usize;
                 Argument::Pointer(address as *mut c_void)
+            }
+        }
+        NativeType::Struct(spec) => {
+            let owner = if let Ok(pointer) = Class::<memory::Pointer>::from_value(&value) {
+                pointer.try_borrow()?.owner.clone()
+            } else if let Ok(pointer) = Class::<memory::UnsafePointer>::from_value(&value) {
+                pointer.try_borrow()?.owner.clone()
+            } else {
+                return Err(Exception::throw_type(
+                    ctx,
+                    "FFI struct argument requires a Pointer or UnsafePointer",
+                ));
+            };
+            Argument::Struct {
+                owner,
+                bytes: structure::StructBytes::new(ctx, spec.size)?,
             }
         }
     })
@@ -336,7 +381,7 @@ struct ReturnSlot([u8; 16]);
 unsafe fn read_result<'js>(
     ctx: &Ctx<'js>,
     slot: &ReturnSlot,
-    ty: NativeType,
+    ty: &NativeType,
 ) -> Result<Value<'js>> {
     let addr = slot.0.as_ptr();
     let word = || unsafe { addr.cast::<usize>().read() };
@@ -382,6 +427,7 @@ unsafe fn read_result<'js>(
                 &text,
             )?))
         }
+        NativeType::Struct(_) => unreachable!("struct results use separate storage"),
     }
 }
 
@@ -410,8 +456,8 @@ fn ffi_call<'js>(
     ctx: Ctx<'js>,
     handle: f64,
     symbol: String,
-    arg_types: Vec<String>,
-    ret_type: String,
+    arg_types: Vec<Value<'js>>,
+    ret_type: Value<'js>,
     args: Vec<Value<'js>>,
 ) -> Result<Value<'js>> {
     if arg_types.len() != args.len() {
@@ -433,7 +479,7 @@ fn ffi_call<'js>(
     let ret_type = NativeType::parse(&ctx, &ret_type)?;
     let mut values = args
         .into_iter()
-        .zip(types.iter().copied())
+        .zip(types.iter())
         .map(|(value, ty)| argument(&ctx, value, ty))
         .collect::<Result<Vec<_>>>()?;
     let lib = get_libraries()
@@ -447,14 +493,35 @@ fn ffi_call<'js>(
             Exception::throw_type(&ctx, &format!("Cannot find FFI symbol: {error}"))
         })?
     };
-    let cif = Cif::new(types.iter().map(|ty| ty.ffi_type()), ret_type.ffi_type());
+    let persistent = callback::PersistentCalls::snapshot(&ctx)?;
+    let has_callback = values
+        .iter()
+        .any(|value| matches!(value, Argument::Callback { .. }));
+    if (has_callback || !persistent.is_empty() || callback::inside_callback_call())
+        && values
+            .iter()
+            .any(|value| matches!(value, Argument::Buffer { .. }))
+    {
+        return Err(Exception::throw_type(
+            &ctx,
+            "FFI callbacks cannot be combined with JavaScript buffers",
+        ));
+    }
+    let mut callbacks = Vec::new();
+    for value in &mut values {
+        if let Argument::Callback { ptr, callback } = value {
+            let active = callback::ActiveCallback::new(&ctx, callback)?;
+            *ptr = active.code();
+            callbacks.push(active);
+        }
+    }
     // Lock each distinct view once so close/free/read/write on that view do not
     // race the native call. Independently created foreign aliases are not
     // synchronized; unsafeView's caller is responsible for those. try_lock
     // avoids a deadlock if unsupported reentrant callbacks access a busy view.
     let mut owners: Vec<memory::AllocationOwner> = Vec::new();
     for value in &values {
-        if let Argument::MemoryView { owner, .. } = value {
+        if let Argument::MemoryView { owner, .. } | Argument::Struct { owner, .. } = value {
             if !owners.iter().any(|existing| Arc::ptr_eq(existing, owner)) {
                 owners.push(owner.clone());
             }
@@ -474,20 +541,48 @@ fn ffi_call<'js>(
                 .as_mut()
                 .ok_or_else(|| Exception::throw_type(&ctx, "Pointer is closed or freed"))?;
             *ptr = allocation.as_mut_ptr().cast();
+        } else if let Argument::Struct { owner, bytes } = value {
+            let index = owners
+                .iter()
+                .position(|existing| Arc::ptr_eq(existing, owner))
+                .expect("struct owner was collected");
+            let allocation = locks[index]
+                .as_mut()
+                .ok_or_else(|| Exception::throw_type(&ctx, "Pointer is closed or freed"))?;
+            if allocation.len() < bytes.size() {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "Pointer is too small for FFI struct",
+                ));
+            }
+            // Both regions are valid for the struct size and have distinct storage.
+            unsafe {
+                ptr::copy_nonoverlapping(allocation.as_mut_ptr(), bytes.as_mut_ptr(), bytes.size())
+            };
         } else {
             resolve_buffer(&ctx, value)?;
         }
     }
+    let _callback_guard = callback::CallbackCallGuard::new(has_callback || !persistent.is_empty());
+    let _persistent_guard = persistent.enter(&ctx);
+    let cif = Cif::new(types.iter().map(|ty| ty.ffi_type()), ret_type.ffi_type());
     let ffi_args: Vec<Arg> = values.iter().map(Argument::as_ffi_arg).collect();
     let mut output = ReturnSlot([0; 16]);
-    let out_ptr = if matches!(ret_type, NativeType::Void) {
+    let mut struct_output = match &ret_type {
+        NativeType::Struct(spec) => Some(structure::StructBytes::new(&ctx, spec.size)?),
+        _ => None,
+    };
+    let out_ptr = if let Some(bytes) = &mut struct_output {
+        bytes.as_mut_ptr().cast()
+    } else if matches!(ret_type, NativeType::Void) {
         ptr::null_mut()
     } else {
         output.0.as_mut_ptr().cast()
     };
     // Safety: validated argument storage and return slot match the declared CIF.
     // As with any FFI, the caller must supply the real symbol signature and
-    // valid raw pointers. JS is not re-entered during the synchronous call.
+    // valid raw pointers. Callback-bearing calls reject JS buffers, which could
+    // otherwise be detached or resized while native code holds their addresses.
     unsafe {
         libffi::raw::ffi_call(
             cif.as_raw_ptr(),
@@ -495,7 +590,20 @@ fn ffi_call<'js>(
             out_ptr,
             ffi_args.as_ptr().cast::<*mut c_void>() as *mut *mut c_void,
         );
-        read_result(&ctx, &output, ret_type)
+    }
+    let mut first_exception = None;
+    for callback in &callbacks {
+        callback::collect_error(&ctx, &mut first_exception, callback.check(&ctx));
+    }
+    persistent.collect_errors(&ctx, &mut first_exception);
+    if let Some(exception) = first_exception {
+        return Err(ctx.throw(exception));
+    }
+    if let (Some(bytes), NativeType::Struct(spec)) = (struct_output, &ret_type) {
+        drop(locks);
+        unsafe { memory::from_struct(&ctx, spec, bytes.as_ptr()) }
+    } else {
+        unsafe { read_result(&ctx, &output, &ret_type) }
     }
 }
 
@@ -508,6 +616,9 @@ impl ModuleDef for FfiRawModule {
         decl.declare("__ffi_call")?;
         decl.declare("__ffi_alloc")?;
         decl.declare("__ffi_unsafe_view")?;
+        decl.declare("__ffi_struct_type")?;
+        decl.declare("__ffi_callback")?;
+        decl.declare("__ffi_persistent_callback")?;
         Ok(())
     }
 
@@ -518,6 +629,18 @@ impl ModuleDef for FfiRawModule {
         exports.export("__ffi_call", Function::new(ctx.clone(), ffi_call))?;
         exports.export("__ffi_alloc", Function::new(ctx.clone(), memory::alloc))?;
         exports.export(
+            "__ffi_callback",
+            Function::new(ctx.clone(), callback::define),
+        )?;
+        exports.export(
+            "__ffi_persistent_callback",
+            Function::new(ctx.clone(), callback::persistent),
+        )?;
+        exports.export(
+            "__ffi_struct_type",
+            Function::new(ctx.clone(), structure::define),
+        )?;
+        exports.export(
             "__ffi_unsafe_view",
             Function::new(ctx.clone(), memory::unsafe_view),
         )?;
@@ -526,5 +649,11 @@ impl ModuleDef for FfiRawModule {
 }
 
 pub fn init(ctx: &Ctx) -> Result<()> {
-    memory::init(ctx)
+    memory::init(ctx)?;
+    callback::init(ctx)
+}
+
+/// Enables asynchronous callback delivery for an rquickjs AsyncRuntime.
+pub async fn enable_async_callbacks(ctx: &rquickjs::AsyncContext) -> Result<()> {
+    ctx.with(|ctx| callback::enable_async(&ctx)).await
 }
